@@ -1,2 +1,116 @@
-# NPA-method-using-optimized-SDPs
-This repo uses HPC methods to optimize the run of NPAs using semi definite programs.
+# BatchNPA — NPA-method-using-optimized-SDPs
+
+BatchNPA solves thousands of NPA semidefinite programs at once and returns a
+**certified upper bound** on the quantum value of each Bell inequality. All
+instances in a batch share one moment-matrix structure; only the Bell
+coefficients change. The solver is a batched ADMM that runs the whole batch
+through one compiled kernel (JAX on GPU or CPU).
+
+Headline metric: certified bounds per second (and per joule) at a fixed accuracy.
+
+## Status
+
+| Phase | Content | State |
+|---|---|---|
+| 1 | Single-GPU JAX prototype, CHSH level 1 = 2√2 | **implemented** |
+| 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 | **implemented** (tests for known values included) |
+| 3 | FP64 certification; check against MOSEK | certification **implemented**; MOSEK comparison harness pending |
+| 4 | C++/OpenMP CPU kernel + reference solvers | CVXPY reference (`solvers/reference.py`) only |
+| 5 | Masking vs compaction, pipelining | masking implemented |
+| 6 | MPI across GPUs/nodes, Slurm | not started |
+| 7 | Symmetry reduction | not started |
+| 8 | Benchmark campaign, release | not started |
+
+## Install
+
+```bash
+conda env create -f environment.yml && conda activate batchnpa
+# or: pip install -e ".[jax,dev]"          (CPU)
+#     pip install -e ".[gpu,dev]"          (CUDA 12)
+#     pip install -e ".[reference]"        (CVXPY + SCS + MOSEK baselines)
+pytest
+```
+
+## Quick start
+
+```bash
+python -m batchnpa.bench.run --family chsh --level 1 --batch 1000
+python -m batchnpa.bench.run --family random --scenario 3,3,2,2 --level 1+AB --batch 4096
+python -m batchnpa.bench.run --family cglmp3 --level 1+AB --backend numpy --dtype float64
+```
+
+```python
+from batchnpa.builder import CHSH_SCENARIO, build_moment_structure, random_batch, objective_matrices
+from batchnpa.solvers import ADMMSettings
+from batchnpa.solvers.admm_jax import BatchedADMM
+from batchnpa.certify import certify_batch
+
+ms = build_moment_structure(CHSH_SCENARIO, "1+AB")           # once per scenario/level
+C, offset = objective_matrices(ms, random_batch(CHSH_SCENARIO, 4096, seed_base=0))
+res = BatchedADMM(ms, ADMMSettings(tol=1e-5)).solve(C, offset)  # FP32 on the device
+cert = certify_batch(ms, C, offset, res.dual_matrix)          # FP64, thread pool
+cert["bound"]                                                 # certified upper bounds
+```
+
+## How it works
+
+**Builder** (`batchnpa/builder/`). Operator words use Collins–Gisin projectors
+(last outcome of each measurement dropped). Each entry `<S_i† S_j>` is reduced
+(idempotence, orthogonality, Alice–Bob commutation) and identified with its
+adjoint (real moment matrix). Equal words form groups. Zero and identity words
+are fixed groups. The output is `cls` (n×n group ids), `counts`, and fixed values.
+Bell expressions are CG vectors; `objective_matrices` spreads each group's
+coefficient evenly over the group's entries, so `<C, X> + offset` is the Bell value.
+
+**Batched ADMM** (`solvers/admm_jax.py`, reference copy in `solvers/admm_numpy.py`):
+
+```
+X ← Π_A(Z − U + C/ρ)     group averaging (segment_sum) + fixed entries
+Z ← Π_PSD(X + U)         one batched eigh, negative eigenvalues clipped
+U ← U + X − Z
+```
+
+Every instance has its own ρ (residual balancing) and convergence flag.
+Converged instances are frozen (masking). `check_every` iterations run on the
+device between host checks. Compilation is ahead of time per batch size and is
+reported separately from solve time.
+
+**Certification** (`certify/bounds.py`). For *any* symmetric Y and any quantum
+moment matrix X,
+`<C,X> = Σ_fixed v_g r_g + Σ_free y_k r_k + <Y,X>`, with `r_g = Σ_{(i,j)∈g}(C−Y)_ij`.
+Moments of projector products satisfy |y_k| ≤ 1 and tr X ≤ n, so
+
+```
+bound = offset + Σ_fixed v_g r_g + Σ_free |r_k| + n · max(0, λ_max(Y)) + rounding slack
+```
+
+We take Y = ρU from ADMM and shift it so every r_k is ≈ 0. Then λ_max(Y) ≈ 0
+and the bound is tight. Because the inequality holds for any Y, a poorly
+converged instance still gets a valid, just looser, bound.
+
+*Caveat:* the λ_max error term is a LAPACK backward-error bound
+(10·n·ε·‖Y‖_F), not interval arithmetic. If you need a proof that holds to the
+last bit, replace it with a verified eigenvalue bound (e.g. Rump's Cholesky
+test). The code is written so that only this one term changes.
+
+## Layout
+
+```
+batchnpa/
+  builder/   reduce.py, operators.py, moment.py, objectives.py
+  solvers/   common.py, admm_jax.py, admm_numpy.py, reference.py, cpu/ (C++ kernel, Phase 4)
+  certify/   bounds.py
+  parallel/  (MPI driver, pipeline — Phases 5–6)
+  bench/     run.py, configs/
+  slurm/     (Phase 6)
+tests/       test_builder.py, test_solvers.py, test_admm_jax.py
+```
+
+## Reproducibility
+
+Random instance `i` always uses seed `seed_base + i`, so a batch has the same
+contents however it is split across ranks or threads.
+
+## License
+
+GPL-3.0 — see `LICENSE`.
