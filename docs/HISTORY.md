@@ -1,0 +1,202 @@
+# Technical history
+
+A dated record of what was built, why, and what each run showed. Newest entries
+go at the **bottom** of the log. Raw data for every logged run is in
+[`runs/runs.jsonl`](runs/runs.jsonl); this file holds the interpretation.
+
+## How to use this file
+
+**Logging a run.** Add `--log` (and a short `--label`) to any benchmark command:
+
+```bash
+python -m batchnpa.bench.run --family i3322 --level 1+AB --batch 256 --repeats 5 \
+    --log --label "gpu-t4-baseline"
+python -m batchnpa.bench.compare --batch 50 --log --label "mosek-check"
+```
+
+Each line of `runs.jsonl` stores the commit (and whether the tree had
+uncommitted changes), CPU/GPU model, usable cores, library versions, thread
+environment variables, every solver setting, and the results. Load it with
+`pandas.read_json("docs/runs/runs.jsonl", lines=True)`.
+
+**Rules for benchmark-grade numbers**
+- Commit before running; a run with `git.dirty = true` is exploratory only.
+- Use `--repeats 5` or more and quote the median (the scripts report medians).
+- Compile time is reported separately and is not in the throughput.
+- Set and record thread counts (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+  MOSEK's `--ref-threads`). An unfair baseline invalidates the comparison.
+- Note anything else running on the machine. Laptop numbers are for regression
+  tracking, not for the paper.
+
+**Adding an entry.** Add one entry per piece of work: date, commit(s), what
+changed and why, results (table plus run ids), decisions, open issues. Results
+from before the run log existed are marked *(not in log)*.
+
+---
+
+## Machines
+
+| Name | CPU | Cores | GPU | Notes |
+|---|---|---|---|---|
+| laptop | Intel i7-10750H @ 2.60 GHz | 6 cores / 12 threads | none used (JAX CPU backend) | 15 GB RAM; development only |
+
+---
+
+## Log
+
+### 2026-11-30 · Phases 1–2: builder, batched ADMM, certification · `1addc3d`
+
+**Built**
+- `builder/`: Collins–Gisin operator lists for NPA levels 1, 1+AB and 2; word
+  reduction (idempotence, orthogonality, Alice–Bob commutation); `w` and `w†`
+  identified (real moment matrix); equality groups `cls`/`counts`; zero and
+  identity groups fixed. Families: CHSH, I3322, CGLMP d=3, random (instance `i`
+  uses seed `base + i`).
+- `solvers/admm_jax.py`: the whole batch in one jit-compiled kernel;
+  `check_every` iterations per device call; masking of finished instances;
+  ahead-of-time compile timed separately. `solvers/admm_numpy.py`: the same
+  algorithm in NumPy (tests, oracle).
+- `certify/bounds.py`: FP64 bound from any dual matrix
+  `Y`: `offset + Σ_fixed v_g r_g + Σ_free |r_k| + n·max(0, λ_max(Y)) + rounding slack`.
+- `solvers/reference.py`: CVXPY reference (MOSEK, SCS, Clarabel).
+
+**Moment-matrix sizes** (checked against the literature)
+
+| Scenario | Level 1 | 1+AB | 2 |
+|---|---|---|---|
+| CHSH (2222) | 5 | 9 | 13 |
+| I3322 (3322) | 7 | 16 | 28 |
+| CGLMP₃ (2233) | 9 | 25 | 41 |
+
+CHSH level 1 has 11 groups (1 fixed).
+
+### 2026-11-30 · Environment setup
+
+- Ubuntu 24.04 with system Python 3.12: `pip install` is blocked (PEP 668), and
+  `python3-venv` is not installed by default. Fix: `sudo apt install
+  python3-venv python3-pip`, then use a venv in `.venv/` (git-ignored).
+- Installed: numpy 2.5.5, scipy 1.18.1, jax 0.12.1 (CPU), cvxpy, clarabel, scs,
+  mosek 11.2.9.
+- The MOSEK license is kept as `mosek.lic` in the repo root; `*.lic` is
+  git-ignored. Point to it with `MOSEKLM_LICENSE_FILE`.
+- First test run: 18/18 passed.
+
+### 2026-11-30 · Known values verified with Clarabel *(not in log)*
+
+| Problem | BatchNPA certified bound | Clarabel | Reference |
+|---|---|---|---|
+| CHSH, level 1 | 2.8284341 | — | 2√2 = 2.8284271 |
+| CGLMP₃, 1+AB | 2.914854 | — | 1 + √(11/3) = 2.914854 |
+| I3322, level 1 | 0.375 | 0.375 | |
+| I3322, 1+AB | 0.2514709 | 0.2514709 | |
+| I3322, level 2 | 0.2509576 (ADMM not converged) | 0.2509398 | |
+
+The I3322 1+AB test range, first set from memory, was tightened to the
+verified 0.2514709.
+
+### 2026-11-30 · Phase 3, first MOSEK comparison *(not in log)*
+
+Batch of 50 random inequalities per case; batched ADMM in JAX FP32, tol 1e-5;
+MOSEK 11.2.9 with 1 thread, tol 1e-8. Times are on the laptop.
+
+| Case | n | Violations | Median bound − MOSEK | Worst | Converged | ADMM | MOSEK |
+|---|---|---|---|---|---|---|---|
+| CHSH 1 | 5 | 0 | 1.4e-5 | 1.3e-4 | 100% | 0.08 s | 0.53 s |
+| CHSH 1+AB | 9 | 0 | 4.1e-5 | 4.8e-4 | 100% | 0.42 s | 1.16 s |
+| CHSH 2 | 13 | 0 | 9.2e-5 | 3.5e-4 | 100% | 2.37 s | 2.66 s |
+| I3322 1 | 7 | 0 | 2.7e-5 | 4.4e-4 | 100% | 0.15 s | 0.86 s |
+| I3322 1+AB | 16 | 0 | 2.9e-4 | 3.1e-2 | 98% | 18.4 s | 2.99 s |
+| I3322 2 | 28 | 0 | 6.9e-4 | 1.2e-1 | 92% | 106 s | 10.2 s |
+| CGLMP₃ 1 | 9 | 0 | 7.3e-5 | 8.7e-4 | 100% | 0.39 s | 0.85 s |
+| CGLMP₃ 1+AB | 25 | 0 | 4.1e-4 | 2.7e-2 | 96% | 46.6 s | 8.13 s |
+| CGLMP₃ 2 | 41 | 0 | 9.1e-4 | 3.7e-3 | 100% | 30.7 s | 27.4 s |
+
+Safety held: 0 of 450 certified bounds were below MOSEK. But a few instances
+ran to `max_iter` = 20 000 without converging; they dominated batch time and
+gave loose bounds.
+
+### 2026-11-30 · ADMM stall diagnosed and fixed · `5759d68`
+
+**Diagnosis.** In the stuck instance (I3322 1+AB, random seed 44) the primal
+residual reached 1.9e-5 at iteration 1 000, then *grew* to 9e-3 and stayed
+there. With ρ held fixed, the same instance converged to 1e-15 by iteration
+5 000 and matched Clarabel (5.645789). Cause: ρ was rebalanced every 50
+iterations (×/÷ 2 when the residual ratio exceeded 10) and oscillated. ADMM's
+convergence guarantee needs ρ to settle eventually. FP32 was ruled out: FP64
+gave identical iteration counts.
+
+**Variant sweep** (NumPy FP64, tol 1e-6, 30 random instances, max 20 000 iterations;
+iterations shown as median / p90 / max) *(not in log)*
+
+| Variant | I3322 1+AB | CGLMP₃ 1+AB | I3322 2 |
+|---|---|---|---|
+| old: adapt every 50 | 1050 / 11405 / 20000 (90% conv.) | 800 / 20000 / 20000 (87%) | 2575 / 20000 / 20000 (87%) |
+| fixed ρ = 1 | 1000 / 2810 / 5050 | 750 / 1650 / 1750 | 2475 / 7370 / 14150 |
+| fixed ρ + objective scaling | 1550 / 3535 / 9150 | 1125 / 2405 / 4500 | 3625 / 8125 / 20000 (97%) |
+| adapt, doubling interval + scaling | 1375 / 3015 / 4600 | 1000 / 2005 / 2150 | 2750 / 7195 / 14300 |
+| … + over-relaxation α = 1.6 | 1775 / 4290 / 8450 | 1225 / 2610 / 3700 | 4525 / 10405 / 20000 (97%) |
+| **doubling + scaling, ρ₀ = 0.25 (chosen)** | **925 / 2505 / 5200** | **700 / 1605 / 2000** | **2300 / 6585 / 11800** |
+| doubling, no scaling | 975 / 2705 / 4750 | 750 / 1615 / 2000 | 2325 / 6630 / 12000 |
+| doubling interval ×1.5 | 1250 / 2945 / 4150 | 1000 / 1810 / 2050 | 2800 / 7060 / 13350 |
+| μ = 5 | 1250 / 2820 / 4600 | 825 / 1950 / 2100 | 2600 / 7225 / 14300 |
+
+**Decisions**
+- Adapt ρ, but double the interval between updates after each update.
+- Scale each objective to ‖C‖_F = 1 (about the same speed as unscaled here,
+  but robust to coefficient magnitude); ρ₀ = 0.25.
+- Over-relaxation is kept as the option `relax` but is off: it was slower in
+  every case.
+- The JAX and NumPy backends give identical iteration counts (values differ by
+  at most 1e-13 in FP64).
+- Regression test added for the seed-44 instance.
+
+**MOSEK comparison after the fix** (same setup as above; run `7fe7818ce74d` at
+commit `73e4187` reproduces it)
+
+| Case | Converged | Worst bound − MOSEK | ADMM | MOSEK |
+|---|---|---|---|---|
+| I3322 1+AB | 98% → **100%** | 3.1e-2 → **1.1e-3** | 18.4 → **3.7 s** | 3.4 s |
+| I3322 2 | 92% → **100%** | 1.2e-1 → **2.4e-3** | 106 → **42 s** | 10.7 s |
+| CGLMP₃ 1+AB | 96% → **100%** | 2.7e-2 → **2.4e-3** | 46.6 → **3.9 s** | 8.6 s |
+| CGLMP₃ 2 | 100% | 3.7e-3 → 3.2e-3 | 30.7 → 22 s | 30.3 s |
+
+Other cases were unchanged. Violations: 0 / 450.
+
+### 2026-11-30 · Run log added; first logged baselines · `73e4187`
+
+`bench/runlog.py`; `--log`/`--label` on `bench.run` and `bench.compare`.
+
+Laptop, JAX CPU FP32, tol 1e-5, `OMP_NUM_THREADS=1`, 5 repeats (medians):
+
+| Run id | Case | Batch | Iterations (median) | Solve | Certify | Certified bounds/s |
+|---|---|---|---|---|---|---|
+| `54c44511f04b` | CHSH 1 | 1000 | 100 | 0.37 s | 0.11 s | 2083 |
+| `7814728b831e` | CGLMP₃ 1+AB | 256 | 1150 | 15.4 s | 0.04 s | 16.6 |
+| `5e3894af2968` | I3322 1+AB | 256 | 2000 | 11.5 s | 0.04 s | 22.2 |
+| `7fe7818ce74d` | MOSEK comparison, all 9 cases | 50 each | — | — | — | 0 violations |
+
+The named-family runs repeat a single inequality `batch` times, so every
+instance needs the same number of iterations (no stragglers). Random batches
+are the realistic case.
+
+**Correction:** earlier notes said the laptop had "1 core". That was wrong:
+`nproc` was run with `OMP_NUM_THREADS=1`, which it obeys. The laptop has 12
+logical cores, and JAX's CPU backend may use several of them. The laptop
+timings above are therefore not single-core numbers.
+
+---
+
+## Open issues
+
+1. **Stragglers.** On I3322 level 2 the median is about 1 250 iterations but a
+   few instances need about 12 000, and masking makes the whole batch wait for
+   them. Fix: compaction (Phase 5).
+2. **Certification cost.** About 30% of the time on CHSH 1 (0.11 s per 1 000
+   instances) because certification runs one Python call per instance. Fix:
+   a batched `eigvalsh` over the whole batch.
+3. **The `gap` metric in `bench.run`** is measured against the ADMM primal,
+   which can overshoot slightly and give a negative gap. Report bound − MOSEK
+   instead.
+4. **λ_max error term.** It uses a LAPACK backward-error bound, not interval
+   arithmetic. Consider Rump's Cholesky test if a fully verified bound is needed.
+5. **No GPU numbers yet.** Run on a free T4/P100 (Kaggle or Colab) next.

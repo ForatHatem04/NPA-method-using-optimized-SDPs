@@ -111,6 +111,13 @@ batchnpa/
 tests/       test_builder.py, test_solvers.py, test_admm_jax.py
 ```
 
+## Technical history and run log
+
+[`docs/HISTORY.md`](docs/HISTORY.md) records what was built, why, and the
+results of each experiment. Benchmark scripts append machine-readable records
+to [`docs/runs/runs.jsonl`](docs/runs/runs.jsonl) when run with
+`--log --label <tag>` (commit, hardware, versions, settings, results).
+
 ## Reproducibility
 
 Random instance `i` always uses seed `seed_base + i`, so a batch has the same
