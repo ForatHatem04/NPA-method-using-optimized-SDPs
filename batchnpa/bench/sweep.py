@@ -45,6 +45,12 @@ PRESETS = {
     "gpu": dict(cases="chsh:1,i3322:1+AB,cglmp3:1+AB,i3322:2,cglmp3:2",
                 batches="256,1024,4096,16384", dtypes="float32,float64", repeats=3,
                 projections="eigh,poly-single,poly-single-tf32,screen16", modes="mask,compact"),
+    # GPU stress test: per-iteration cost of eigh vs the polynomial projection as n grows
+    # (n = 28, 41, 52, 88, 89, 137). Fixed iteration count, so convergence plays no part.
+    "stress": dict(cases="i3322:2,cglmp3:2,i3322:1+AB+AAB+ABB,i3322:3,cglmp3:1+AB+AAB+ABB,cglmp3:3",
+                   batches="64,256,1024", dtypes="float32", repeats=3,
+                   projections="eigh,poly-single,poly-single-tf32,screen16", modes="mask",
+                   fixed_iters=200),
     # full grid for the paper/poster
     "full": dict(cases="chsh:1,chsh:2,i3322:1,i3322:1+AB,i3322:2,cglmp3:1,cglmp3:1+AB,cglmp3:2",
                  batches="16,64,256,1024,4096,16384", dtypes="float32,float64", repeats=5,
@@ -106,9 +112,12 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
     ms = ms_cache[key]
     C, off = objective_matrices(ms, random_batch(sc, B, seed_base=args.seed))
     kw = {"max_iter": args.max_iter, **PROJECTIONS[proj]}
+    if args.fixed_iters:  # per-iteration timing: never converge, no fallback, same count for all
+        kw.update(max_iter=args.fixed_iters, fallback_after=None)
     if mode == "compact":
         kw["slots"] = max(1, B // args.compact_div)
-    st = ADMMSettings(tol=tol_for(args, dtype), check_every=args.check_every, **kw)
+    st = ADMMSettings(tol=0.0 if args.fixed_iters else tol_for(args, dtype),
+                      check_every=args.check_every, **kw)
     skey = (name, level, dtype, proj, mode, B)
     if skey not in solver_cache:
         from ..parallel.devices import batch_devices
@@ -148,6 +157,10 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
         "n_devices": solver.ndev,
         "compile_s": compile_s, "warmup_s": warmup_s,
         "chunks": res.meta.get("chunks"),
+        "fixed_iters": args.fixed_iters,
+        # executed iterations include frozen slots (they still compute) and the in-flight chunk
+        "ms_per_batch_iter": 1e3 * solve_med / (res.meta["chunks"] * st.check_every),
+        "slot_iters_per_s": res.meta["slots"] * res.meta["chunks"] * st.check_every / solve_med,
         "xla_flops_per_iter": cost.get("flops"), "xla_bytes_per_iter": cost.get("bytes"),
         "pipelined_total_s": pipe["total_s"], "pipelined_cert_tail_s": pipe["tail_s"],
         "pipelined_bounds_per_s": B / pipe["total_s"],
@@ -190,6 +203,8 @@ def main(argv=None, on_row=None):
     p.add_argument("--tol-by-dtype", default=None,
                    help="per-precision tolerance, e.g. float32=1e-5,float64=1e-7 (default: --tol for all)")
     p.add_argument("--profile", default=None, metavar="DIR", help="JAX profiler trace per config")
+    p.add_argument("--fixed-iters", type=int, default=None,
+                   help="run exactly this many iterations (tol 0, no fallback): per-iteration timing")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--max-iter", type=int, default=20000)
@@ -203,9 +218,9 @@ def main(argv=None, on_row=None):
     p.add_argument("--label", default="")
     args = p.parse_args(argv)
     preset = PRESETS[args.preset or "quick"]
-    for k in ("cases", "batches", "dtypes", "repeats", "projections", "modes"):
+    for k in ("cases", "batches", "dtypes", "repeats", "projections", "modes", "fixed_iters"):
         if getattr(args, k) is None:
-            setattr(args, k, preset[k])
+            setattr(args, k, preset.get(k))
 
     if args.cpu_devices:
         from ..parallel.devices import configure_cpu_devices

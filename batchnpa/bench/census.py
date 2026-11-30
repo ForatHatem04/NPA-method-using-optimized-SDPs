@@ -9,6 +9,7 @@ Pipeline per chunk of random inequalities (instance i uses seed base + i):
   stage "L1"    : level 1,    FP32, to tolerance
   stage "L1+AB" : level 1+AB, FP32, to tolerance
   stage "L2"    : level 2,    FP32, to tolerance
+  stage "L1+AB+AAB+ABB": the next level (n = 52 for 3322, 89 for CGLMP3), FP32
   stage "polish": last level, FP64 eigh, tight tolerance (still-undecided only)
 
 Each stage runs only on instances still *undecided*. An instance is settled
@@ -95,7 +96,8 @@ def main(argv=None):
     p.add_argument("--n", type=int, default=4096, help="number of random inequalities")
     p.add_argument("--chunk", type=int, default=4096)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--levels", default="1,1+AB,2")
+    p.add_argument("--levels", default="1,1+AB,2,1+AB+AAB+ABB",
+                   help="stages in order; the last (higher) level runs only on still-undecided instances")
     p.add_argument("--no-screen", action="store_true", help="skip the FP16 screening stage")
     p.add_argument("--screen-iters", type=int, default=300)
     p.add_argument("--projection", default="poly-single", choices=["eigh", "poly-single"])
