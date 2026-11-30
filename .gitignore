@@ -16,3 +16,12 @@ bin-release/
 # Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
 # should NOT be excluded as they contain compiler settings and other important
 # information for Eclipse / Flash Builder.
+
+# Python development environments and build output
+.venv*/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.ipynb_checkpoints/
