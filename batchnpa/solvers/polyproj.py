@@ -16,9 +16,11 @@ Differences from the paper:
   * s = ||X||_F instead of a Lanczos bound: n <= ~50 here, so the cost is at
     most log10(sqrt(n)) < 1 digit, and there is no data-dependent iteration.
   * Batched over the leading axis.
-The paper's stability rescaling is applied: the iterate is divided by 1.01
-after every half-precision step, and by 1.001 after each of the first eight
-single-precision steps (Section 3.4).
+  * Stability rescaling (Section 3.4): the iterate is divided by 1.001 after
+    each of the first eight single-precision steps, as in the paper. In half
+    precision it is divided by 1.01 after every step *except the last*. The
+    paper's final rescale leaves sign ~ 0.99, i.e. about 0.5% projection error.
+    Without the rescaling at all, FP16 overflows.
 
 The projection is approximate (error ~1e-5 * s single, ~1e-4 * s half; worse
 for eigenvalues within 1e-3 * s of zero). This is safe here because
@@ -84,3 +86,39 @@ def proj_psd_poly_numpy(V: np.ndarray, variant: str = "poly-single", compute_dty
     P = 0.5 * (X0 + X0 @ Y)
     P = 0.5 * (P + np.swapaxes(P, -1, -2))
     return (P.astype(np.float64) * s).astype(out_dtype)
+
+
+def make_proj_psd_poly_jax(variant: str = "poly-single", compute_dtype=None, precision=None):
+    """Return a jit-friendly batched polynomial projection V (B,n,n) -> Pi_PSD(V).
+
+    compute_dtype: dtype of the matrix products (e.g. jnp.float16 / bfloat16 for
+        tensor cores); None keeps the input dtype.
+    precision: jax.lax.Precision for the products ("default" lets XLA use TF32
+        on Ampere+ for float32 inputs; "highest" forces true FP32).
+    """
+    import jax.numpy as jnp
+    from jax import lax
+
+    coeffs, r, k_rescale = VARIANTS[variant]
+    prec = None if precision is None else lax.Precision[precision.upper()]
+    mm = lambda A, B: jnp.matmul(A, B, precision=prec)
+
+    def project(V):
+        out_dtype = V.dtype
+        cd = out_dtype if compute_dtype is None else jnp.dtype(compute_dtype)
+        V = 0.5 * (V + jnp.swapaxes(V, -1, -2))
+        s = jnp.sqrt(jnp.sum(V * V, axis=(-2, -1)))
+        s = jnp.where(s > 0, s, jnp.ones_like(s))[:, None, None]
+        X0 = (V / s).astype(cd)
+        Y = X0
+        for t, (a, b, c) in enumerate(coeffs):
+            Y2 = mm(Y, Y)
+            Y4 = mm(Y2, Y2)
+            Y = mm(Y, b * Y2 + c * Y4) + a * Y
+            if t < k_rescale:
+                Y = Y * jnp.asarray(1.0 / r, cd)
+        P = 0.5 * (X0 + mm(X0, Y))
+        P = P.astype(out_dtype)
+        return 0.5 * (P + jnp.swapaxes(P, -1, -2)) * s
+
+    return project

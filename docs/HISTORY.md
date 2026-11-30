@@ -237,6 +237,72 @@ access to be confirmed), Modal (T4, L4, A10G, A100, H100).
   `slurm_single_gpu.sh`.
 - Tested on CPU only. No GPU run yet.
 
+### 2026-11-30 · Contributions refined; factorization-free PSD projection
+
+**Contributions (after the user's literature review)**
+1. *Batching across Bell inequalities.* Existing GPU SDP solvers batch cones
+   inside one problem, and the quantum-information GPU work (Boghiu & Simonov)
+   solves problems one at a time.
+2. *Precision as a free knob, because of certification.* Iterate in FP32 or
+   lower and certify in FP64. A low-precision solve cannot give a wrong bound,
+   only a looser one, and the looseness is measurable.
+3. *Batched, factorization-free PSD projection.* Composite polynomial filtering
+   (Kang, Han, Groudiev, Yang, arXiv:2507.09165) needs only matrix
+   multiplications, which suit tensor cores. It was proposed for single large
+   problems; using it batched, inside NPA, with certification is new.
+
+**Implementation** (`solvers/polyproj.py`): Π(X) = ½X(I + sign(X)), with sign
+given by a composite of odd quintics. The coefficients were checked digit by
+digit against Tables 1 and 2 of the v2 PDF: single precision T = 10 (31 GEMMs),
+half precision T = 7 (22 GEMMs). Deviations from the paper:
+- scaling by ‖X‖_F instead of Lanczos (n ≤ 41 costs < 1 digit);
+- in half precision, no rescale after the last step. The paper's final ÷1.01
+  leaves sign ≈ 0.99, i.e. 0.5% error. FP16 median error 4.3e-3 → 2.6e-3.
+
+Without the rescaling at all, FP16 overflows to NaN. Settings added:
+`psd_projection`, `poly_dtype`, `matmul_precision` (JAX), and a warm start
+(`warm_projection`, `warm_poly_dtype`, `warm_iters`).
+
+**Projection accuracy** (relative Frobenius error vs `eigh`, random 28×28) *(not in log)*
+
+| Variant | Compute | Median | Max |
+|---|---|---|---|
+| poly-single | FP32 | 1.2e-6 | 2.4e-6 |
+| poly-single, 16/28 eigenvalues ≈ 0 | FP32 | 1.2e-5 | 1.6e-5 |
+| poly-half | FP16 | 2.5e-3 | 6.4e-3 |
+| poly-half | BF16 | 2.8e-2 | 1.2e-1 |
+
+BF16 is too coarse (8-bit mantissa), so FP16 is the half-precision format to use.
+
+**Inside ADMM** (30 random instances; bound − optimum, where the optimum comes
+from a tol 1e-9 solve) *(not in log)*
+
+| Case | Projection | Iterations (med/max, tol 1e-5) | Bound − opt (median) |
+|---|---|---|---|
+| CHSH 2 | eigh FP32 | 400 / 3050 | 8.8e-5 |
+| CHSH 2 | poly-single FP32 | 400 / 3050 | 8.3e-5 |
+| I3322 1+AB | eigh FP32 | 725 / 4000 | 2.8e-4 |
+| I3322 1+AB | poly-single FP32 | 725 / 4050 | 2.8e-4 |
+| CHSH 2 | poly-half FP16 | never converges | 1.4e-2 (min +3.1e-3: still valid) |
+
+- poly-single is a drop-in replacement for eigh: same iterations, same bounds.
+- FP16 stalls at residual ≈ 5e-3 after about 200 iterations (eigh passes that
+  level by iteration 100). So FP16 is useful only as (a) a short warm start or
+  (b) **coarse certified bounds for screening**. In the census, an instance
+  whose cheap FP16 bound is already below the local bound is settled; only
+  borderline instances need FP32. Certification makes that decision safe:
+  adaptive precision with certificates.
+- FP16 warm start (100 iterations), I3322 1+AB, 64 instances, JAX: iterations
+  550/4050 → 500/3100, same bounds.
+
+**Laptop CPU, JAX FP32, I3322 1+AB, B = 64** (indicative only; GPU is the real test):
+eigh 5.04 s; poly-single 4.34 s; poly-single-tf32 4.13 s; warm16 3.29 s;
+screen16 0.38 s (300 iterations, coarse bounds); FP64 eigh 6.81 s.
+
+**Sweep:** `--projections eigh,poly-single,poly-single-tf32,warm16,screen16` is
+now in both presets. On A100/H100, `poly-single-tf32` (TF32 tensor cores) vs
+`poly-single` (true FP32) is another point on the precision axis.
+
 ---
 
 ## Open issues
@@ -256,4 +322,10 @@ access to be confirmed), Modal (T4, L4, A10G, A100, H100).
 6. **Census prerequisites:** local bound by enumerating deterministic
    strategies (64 for 3322, 81 for CGLMP₃); running several levels on the
    same instances; compaction for random batches (stragglers).
-7. **Literature review** to confirm that no batched NPA solver or census exists.
+7. **Literature review** to confirm that no batched NPA solver or census exists
+   (user has done a first pass; Boghiu & Simonov to be cited).
+8. **Screening pipeline for the census:** FP16 certified bound, then compare
+   with the local bound, then refine only borderline instances in FP32.
+   Measure how many instances are settled at each precision.
+9. **Tensor-core shapes:** n = 5–41 is not a multiple of 8/16. Test padding to
+   16 or 32 on GPU.

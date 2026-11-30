@@ -45,10 +45,15 @@ class BatchedADMM:
             means = jnp.where(fixed_mask, fixed_vals, sums / counts)
             return means[:, cls_flat].reshape(B, n, n)
 
-        def proj_psd(V):
-            V = 0.5 * (V + jnp.swapaxes(V, -1, -2))
-            w, Q = jnp.linalg.eigh(V)
-            return (Q * jnp.maximum(w, 0)[:, None, :]) @ jnp.swapaxes(Q, -1, -2)
+        def make_proj(kind, poly_dtype):
+            if kind == "eigh":
+                def proj_psd(V):
+                    V = 0.5 * (V + jnp.swapaxes(V, -1, -2))
+                    w, Q = jnp.linalg.eigh(V)
+                    return (Q * jnp.maximum(w, 0)[:, None, :]) @ jnp.swapaxes(Q, -1, -2)
+                return proj_psd
+            from .polyproj import make_proj_psd_poly_jax
+            return make_proj_psd_poly_jax(kind, poly_dtype, st.matmul_precision)
 
         def fro(M):
             return jnp.sqrt(jnp.sum(M * M, axis=(-2, -1)))
@@ -57,7 +62,8 @@ class BatchedADMM:
 
         alpha = st.relax
 
-        def chunk(state, C, adapt):
+        def make_chunk(proj_psd):
+          def chunk(state, C, adapt):
             def body(_, s_):
                 X, Z, U, rho, done, iters, r, s = s_
                 rho3 = rho[:, None, None]
@@ -82,8 +88,16 @@ class BatchedADMM:
                 rho = rho * f
                 U = U / f[:, None, None]
             return (X, Z, U, rho, done, iters, r, s)
+          return chunk
 
-        self._chunk = jax.jit(chunk, donate_argnums=(0,))
+        self._chunk = jax.jit(make_chunk(make_proj(st.psd_projection, st.poly_dtype)),
+                              donate_argnums=(0,))
+        # Optional cheap projection (e.g. FP16 polynomial) for the first warm_iters iterations.
+        self._warm_chunks = (math.ceil(st.warm_iters / st.check_every)
+                             if st.warm_projection and st.warm_iters > 0 else 0)
+        self._warm = (jax.jit(make_chunk(make_proj(st.warm_projection, st.warm_poly_dtype)),
+                              donate_argnums=(0,)) if self._warm_chunks else None)
+        self._compiled_warm: dict = {}
 
     # ------------------------------------------------------------------
     def _init_state(self, B: int):
@@ -107,6 +121,8 @@ class BatchedADMM:
         C = jax.ShapeDtypeStruct((B, n, n), self.dtype)
         adapt = jax.ShapeDtypeStruct((), jnp.bool_)
         self._compiled[B] = self._chunk.lower(state, C, adapt).compile()
+        if self._warm is not None:
+            self._compiled_warm[B] = self._warm.lower(self._init_state(B), C, adapt).compile()
         return time.perf_counter() - t0
 
     def solve(self, C, offset=None) -> ADMMResult:
@@ -117,6 +133,7 @@ class BatchedADMM:
         scale = objective_scale(C_np, st.scale_objective)
         compile_time = self.compile(B)
         kernel = self._compiled[B]
+        warm = self._compiled_warm.get(B)
 
         Cd = jnp.asarray(C_np / scale[:, None, None], self.dtype)
         if self.device is not None:
@@ -133,7 +150,8 @@ class BatchedADMM:
             if adapt:
                 interval *= st.adapt_growth
                 next_adapt = k + int(round(interval))
-            state = kernel(state, Cd, yes if adapt else no)
+            k_fn = warm if c <= self._warm_chunks else kernel
+            state = k_fn(state, Cd, yes if adapt else no)
             if bool(state[4].all()):  # host sync on the mask only
                 break
         state = jax.block_until_ready(state)
@@ -145,4 +163,8 @@ class BatchedADMM:
                           primal_value=primal, scale=scale, solve_time=solve_time,
                           compile_time=compile_time,
                           meta={"backend": "jax", "dtype": self.dtype.name,
+                                "psd_projection": st.psd_projection, "poly_dtype": st.poly_dtype,
+                                "matmul_precision": st.matmul_precision,
+                                "warm": [st.warm_projection, st.warm_poly_dtype, st.warm_iters]
+                                if self._warm_chunks else None,
                                 "device": str(jax.devices()[0] if self.device is None else self.device)})

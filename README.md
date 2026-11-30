@@ -76,7 +76,13 @@ frozen (masking). Each objective is scaled to ‖C‖_F = 1 (undone for the dual
 interval between updates doubles each time, so ρ eventually stays fixed.
 Adapting at a fixed interval made ρ oscillate and stalled 10–13% of instances
 on I3322/CGLMP₃ 1+AB and level 2; with the doubling schedule all converge.
-Over-relaxation is available (`relax`) but was slower in our tests. `check_every` iterations run on the
+Over-relaxation is available (`relax`) but was slower in our tests.
+
+**PSD projection.** Either exact (`eigh`) or factorization-free composite
+polynomial filtering (Kang et al., arXiv:2507.09165): `psd_projection=
+"poly-single"` (31 matmuls, ~1e-6 error, a drop-in for eigh) or `"poly-half"`
+in FP16 (22 matmuls, ~3e-3 error: coarse but still certified bounds, or a
+warm start via `warm_projection`). `check_every` iterations run on the
 device between host checks. Compilation is ahead of time per batch size and is
 reported separately from solve time.
 

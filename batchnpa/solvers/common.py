@@ -39,6 +39,12 @@ class ADMMSettings:
     # filtering (Kang et al. 2025): "poly-single" (31 GEMMs) / "poly-half" (22 GEMMs).
     psd_projection: str = "eigh"
     poly_dtype: str | None = None  # compute dtype for poly (e.g. "float16"); None = solver dtype
+    matmul_precision: str | None = None  # JAX: "default" (TF32 on Ampere+), "high", "highest"
+    # Warm start (JAX backend): a cheaper projection for the first warm_iters iterations,
+    # e.g. warm_projection="poly-half", warm_poly_dtype="float16", warm_iters=100.
+    warm_projection: str | None = None
+    warm_poly_dtype: str | None = None
+    warm_iters: int = 0
 
 
 @dataclass
