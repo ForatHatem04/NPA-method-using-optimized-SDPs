@@ -34,7 +34,9 @@ VOLUME = "batchnpa-results"
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("jax[cuda12]", "numpy", "scipy", "nvidia-ml-py")
+    # Pinned for reproducibility (jax[cuda12] resolved to 0.10.2 on 2026-11-30; the
+    # laptop CPU environment has 0.12.1). absl-py is needed by Pallas GPU registration.
+    .pip_install("jax[cuda12]==0.10.2", "numpy", "scipy", "nvidia-ml-py", "absl-py")
     .add_local_dir(ROOT, remote_path="/root/repo",
                    ignore=[".venv", ".git", "docs", "results", "**/__pycache__", "*.lic", "**/*.lic",
                            "*.egg-info", ".pytest_cache"])

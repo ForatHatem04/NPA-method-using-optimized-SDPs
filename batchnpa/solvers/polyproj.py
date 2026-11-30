@@ -124,6 +124,19 @@ def make_proj_psd_poly_jax(variant: str = "poly-single", compute_dtype=None, pre
     return project
 
 
+def fused_unsupported_reason() -> str | None:
+    """Why the fused GPU kernel cannot run here (None = it can, or we are on CPU)."""
+    import jax
+    if jax.default_backend() != "gpu":
+        return None
+    cc = getattr(jax.devices()[0], "compute_capability", None)
+    try:
+        major = int(str(cc).split(".")[0])
+    except (TypeError, ValueError):
+        return f"unknown compute capability {cc!r}"
+    return None if major >= 8 else f"Triton needs compute capability >= 8.0, got {cc}"
+
+
 def fused_pad(n: int) -> int:
     """Padded size for the fused kernel: a power of two >= 16 (Triton dot tiles)."""
     return max(16, 1 << (n - 1).bit_length())
@@ -142,8 +155,14 @@ def make_proj_psd_poly_fused(variant: str, n: int, compute_dtype=None, interpret
     accumulation.
 
     Returns None when the padded size exceeds max_pad (intermediates no longer fit
-    on chip); callers then use make_proj_psd_poly_jax. interpret=None runs the
-    Pallas interpreter on non-GPU backends (for testing on CPU).
+    on chip) or on GPUs the Triton backend does not support; callers then use
+    make_proj_psd_poly_jax. interpret=None runs the Pallas interpreter on non-GPU
+    backends (for testing on CPU).
+
+    GPU requirements (measured on Modal, JAX 0.10.2): the default Pallas GPU
+    backend (Mosaic GPU) does not lower these dot products, so the Triton backend
+    is requested explicitly; Triton needs compute capability >= 8.0 (A100, H100,
+    L4, A10G), so T4 (7.5) and V100 (7.0) use the unfused path.
     """
     import jax
     import jax.numpy as jnp
@@ -157,6 +176,12 @@ def make_proj_psd_poly_fused(variant: str, n: int, compute_dtype=None, interpret
     f32 = jnp.float32
     if interpret is None:
         interpret = jax.default_backend() != "gpu"
+    compiler_params = None
+    if not interpret:
+        if fused_unsupported_reason() is not None:
+            return None
+        from jax.experimental.pallas import triton as pltr
+        compiler_params = pltr.CompilerParams(num_warps=4, num_stages=1)
     sq = pl.Squeezed() if hasattr(pl, "Squeezed") else None
 
     def kernel(x_ref, o_ref):
@@ -187,6 +212,7 @@ def make_proj_psd_poly_fused(variant: str, n: int, compute_dtype=None, interpret
         spec = pl.BlockSpec((sq, N, N), lambda b: (b, 0, 0))
         P = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((B, N, N), f32), grid=(B,),
                            in_specs=[spec], out_specs=spec, interpret=interpret,
+                           compiler_params=compiler_params,
                            name=f"poly_psd_{variant.replace('-', '_')}_{N}")(X0)
         P = P[:, :n, :n].astype(out_dtype)
         return 0.5 * (P + jnp.swapaxes(P, -1, -2)) * s

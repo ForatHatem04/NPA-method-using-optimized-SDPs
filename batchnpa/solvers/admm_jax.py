@@ -76,6 +76,7 @@ class BatchedADMM:
         self._compiled: dict = {}
         self._rescue: BatchedADMM | None = None
         self._pow2_slots = False
+        self.fused_active = None  # for "-fused" projections: True if the Pallas kernel is used
         self.uses_fallback = st.psd_projection != "eigh" and st.fallback_after is not None
         self.limit = min(st.max_iter, st.fallback_after) if self.uses_fallback else st.max_iter
 
@@ -102,9 +103,10 @@ class BatchedADMM:
                     return (Q * jnp.maximum(w, 0)[:, None, :]) @ jnp.swapaxes(Q, -1, -2)
                 return proj_psd
             from .polyproj import make_proj_psd_poly_fused, make_proj_psd_poly_jax
-            if kind.endswith("-fused"):  # one fused kernel per matrix if it fits on chip
+            if kind.endswith("-fused"):  # one fused kernel per matrix if supported here
                 base = kind[: -len("-fused")]
                 fused = make_proj_psd_poly_fused(base, n, poly_dtype)
+                self.fused_active = fused is not None
                 return fused if fused is not None else make_proj_psd_poly_jax(
                     base, poly_dtype, st.matmul_precision)
             return make_proj_psd_poly_jax(kind, poly_dtype, st.matmul_precision)
@@ -304,6 +306,12 @@ class BatchedADMM:
                "r": np.empty(N, dt), "s": np.empty(N, dt)}
         slot = np.full(P, -1)
         buckets = sorted(K["gather"])
+        # stall detection (polynomial projections with fallback): per slot, the reference
+        # residual and the iteration count at which it was last halved
+        stall = self.uses_fallback and init is None
+        ref = np.full(P, np.inf)
+        ref_it = np.zeros(P, np.int64)
+        out["evicted"] = np.zeros(N, bool)
 
         def inits(ids):
             k = len(ids)
@@ -361,6 +369,17 @@ class BatchedADMM:
             chunks += 1
             done = np.asarray(state[4])      # ... while reading chunk k's flags
             occ = slot >= 0
+            if stall:
+                it_k = np.asarray(state[5]).astype(np.int64)
+                rs = np.maximum(np.asarray(state[6]), np.asarray(state[7])).astype(np.float64)
+                better = rs <= st.stall_factor * ref
+                ref = np.where(better, rs, ref)
+                ref_it = np.where(better, it_k, ref_it)
+                stalled = (occ & ~done & (it_k >= st.stall_min_iters)
+                           & (it_k - ref_it >= st.stall_window))
+                if stalled.any():
+                    out["evicted"][slot[stalled]] = True
+                    done = done | stalled    # leave the slot now; finished later by eigh
             fin = occ & done
             queue = N - next_i
             if not (occ & ~done).any() and queue == 0:
@@ -377,8 +396,16 @@ class BatchedADMM:
                 slot[free] = -1
                 nxt, Cd = fill(nxt, Cd, take, ids, empty)
                 slot[take] = ids
+                ref[free], ref_it[free] = np.inf, 0
                 next_i += len(take)
                 refills += 1
+            elif stall and queue == 0 and (fin & ~np.asarray(state[4])).any():
+                # stalled slots with an empty queue: harvest and freeze them now (with work
+                # still queued they wait for the next refill, like finished slots)
+                which = fin & ~np.asarray(state[4])
+                harvest(nxt, which)
+                slot[which] = -1
+                nxt, Cd = fill(nxt, Cd, np.array([], int), np.array([], int), which)
             prev, state = state, nxt
         del prev
         jax.block_until_ready(state)
@@ -414,8 +441,8 @@ class BatchedADMM:
             if on_final is None:
                 return
             conv = (out["r"][ids] <= st.tol) & (out["s"][ids] <= st.tol)
-            final = conv | ~(self.uses_fallback & (out["iters"][ids] >= self.limit)
-                             & (self.limit < st.max_iter))
+            final = conv | ~(self.uses_fallback & (out["evicted"][ids] | (
+                (out["iters"][ids] >= self.limit) & (self.limit < st.max_iter))))
             emit(ids[final], out, ids[final])
 
         t0 = time.perf_counter()
@@ -424,7 +451,7 @@ class BatchedADMM:
         evicted = np.zeros(B, bool)
         rescue_s = 0.0
         if self.uses_fallback:
-            evicted = ~conv & (out["iters"] >= self.limit) & (self.limit < st.max_iter)
+            evicted = ~conv & (out["evicted"] | ((out["iters"] >= self.limit) & (self.limit < st.max_iter)))
             if evicted.any():
                 ev = np.flatnonzero(evicted)
                 rescue = self._rescue_solver()
@@ -451,6 +478,7 @@ class BatchedADMM:
                                 "matmul_precision": st.matmul_precision,
                                 "warm": [st.warm_projection, st.warm_poly_dtype, st.warm_iters]
                                 if self._warm_chunks else None,
+                                "fused_active": self.fused_active,
                                 "slots": out["slots"], "refills": out["refills"],
                                 "chunks": out["chunks"],
                                 "fallback_after": self.limit if self.uses_fallback else None,

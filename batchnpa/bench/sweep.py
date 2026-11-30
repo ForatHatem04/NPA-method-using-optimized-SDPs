@@ -155,6 +155,7 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
         "case": name, "level": ms.level, "n": ms.n, "groups": ms.G, "batch": B, "dtype": dtype,
         "projection": proj, "mode": mode, "slots": res.meta.get("slots"),
         "refills": res.meta.get("refills"), "evicted": res.meta.get("evicted"),
+        "fused_active": res.meta.get("fused_active"),
         "rescue_s": res.meta.get("rescue_s"), "admm": dataclasses.asdict(st),
         "device": str(jax.devices()[0].device_kind),
         "n_devices": solver.ndev,

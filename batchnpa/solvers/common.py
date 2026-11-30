@@ -52,9 +52,14 @@ class ADMMSettings:
     # least refill_frac of the slots are free. None = whole batch at once (masking).
     slots: int | None = None
     refill_frac: float = 0.1
-    # Polynomial projections only: an instance not converged after this many
-    # iterations is finished by an eigh solver, starting from its current state.
-    fallback_after: int | None = 3000
+    # Polynomial projections only: an instance is finished by an eigh solver, from its
+    # current state, when it STALLS (max(r, s) has not fallen by stall_factor within the
+    # last stall_window iterations, after at least stall_min_iters), or at the latest
+    # after fallback_after iterations. None disables the fallback.
+    fallback_after: int | None = 10000
+    stall_window: int = 1000
+    stall_factor: float = 0.5
+    stall_min_iters: int = 1000
 
 
 @dataclass

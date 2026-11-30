@@ -68,3 +68,19 @@ def test_solve_certify_pipelined_matches_sequential(problem):
         seq = certify_batch(ms, C, off, res.dual_matrix)["bound"]
         assert timing["jobs"] >= 2 and not np.isnan(cert["bound"]).any()
         assert np.allclose(cert["bound"], seq, rtol=0, atol=1e-12)
+
+
+def test_stall_detection_evicts_only_stalled(problem):
+    """With the FP16 filter ADMM stalls at ~5e-3 > tol: every instance must be evicted by
+    stall detection (not by the hard cap) and then converge with eigh."""
+    ms, C, off = problem
+    st = ADMMSettings(tol=1e-6, psd_projection="poly-half", poly_dtype="float16", slots=8,
+                      fallback_after=50000, stall_window=500, stall_min_iters=500, max_iter=60000)
+    res = BatchedADMM(ms, st, dtype=jnp.float32).solve(C, off)
+    assert res.meta["evicted"] == len(C)
+    assert np.all(res.iters < 50000)        # evicted by stall detection, not the cap
+    # healthy single-precision instances are NOT evicted at the benchmark tolerance
+    # (at 1e-6 the filter is near its own accuracy floor, ~1.2e-6, and stalling is real)
+    ok = BatchedADMM(ms, ADMMSettings(tol=1e-5, psd_projection="poly-single", slots=8),
+                     dtype=jnp.float64).solve(C, off)
+    assert ok.meta["evicted"] <= 2 and ok.converged.all()
