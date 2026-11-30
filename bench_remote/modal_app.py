@@ -1,8 +1,8 @@
 """Run the benchmark sweep on Modal GPUs; results persist on a Modal Volume.
 
     pip install modal && modal setup                                   # once
-    modal run --detach bench_remote/modal_app.py --gpu T4 --preset gpu
-    modal run --detach bench_remote/modal_app.py --gpu "A100,H100" --preset gpu --label paper
+    modal run --detach bench_remote/modal_app.py::main --gpu T4 --preset gpu
+    modal run --detach bench_remote/modal_app.py::main --gpu "A100,H100" --preset gpu --label paper
     modal run bench_remote/modal_app.py::fetch                         # results -> docs/runs/runs.jsonl
 
 Robustness:
