@@ -33,11 +33,18 @@ def main(argv=None):
     p.add_argument("--check-every", type=int, default=50)
     p.add_argument("--workers", type=int, default=None, help="certification threads")
     p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--devices", default="1",
+                   help="split each batch over devices: 1, all, or a count (GPUs, or CPU devices)")
+    p.add_argument("--cpu-devices", default=None,
+                   help="expose the CPU as N JAX devices ('auto' = usable cores); use with --devices all")
     p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH",
                    help="append this run to the run log (default docs/runs/runs.jsonl)")
     p.add_argument("--label", default="", help="short free-text tag stored with the logged run")
     args = p.parse_args(argv)
 
+    if args.cpu_devices:
+        from ..parallel.devices import configure_cpu_devices
+        configure_cpu_devices(args.cpu_devices)
     sc = Scenario(*map(int, args.scenario.split(",")))
     sc, cg = family_batch(args.family, args.batch, seed_base=args.seed, scenario=sc)
     t0 = time.perf_counter()
@@ -52,7 +59,8 @@ def main(argv=None):
             jax.config.update("jax_enable_x64", True)
         import jax.numpy as jnp
         from ..solvers.admm_jax import BatchedADMM
-        solver = BatchedADMM(ms, st, dtype=getattr(jnp, args.dtype))
+        from ..parallel.devices import batch_devices
+        solver = BatchedADMM(ms, st, dtype=getattr(jnp, args.dtype), devices=batch_devices(args.devices))
         run = lambda: solver.solve(C, offset)
     else:
         from ..solvers import admm_numpy

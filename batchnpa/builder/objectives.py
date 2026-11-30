@@ -186,3 +186,40 @@ def family_batch(name: str, size: int, seed_base: int = 0, start: int = 0,
         return scenario, random_batch(scenario, size, seed_base, start)
     sc, fn = FAMILIES[name]
     return sc, np.tile(fn(), (size, 1))
+
+
+# --------------------------------------------------------------------------
+# Local (classical) bound
+# --------------------------------------------------------------------------
+
+def deterministic_points(sc: Scenario) -> np.ndarray:
+    """(n_det, n_cg) CG moment vectors of all deterministic local strategies.
+
+    Local strategies are mixtures of these, so the local bound of a linear Bell
+    expression is the maximum over this finite set.
+    """
+    from itertools import product
+    ia, ib, oa, ob = sc.inputs_a, sc.inputs_b, sc.outputs_a, sc.outputs_b
+    iA, iB, iAB = _cg_index(sc)
+    pts = []
+    for fa in product(range(oa), repeat=ia):
+        for fb in product(range(ob), repeat=ib):
+            m = np.zeros(sc.n_cg)
+            m[0] = 1.0
+            for x in range(ia):
+                if fa[x] < oa - 1:
+                    m[iA(x, fa[x])] = 1.0
+            for y in range(ib):
+                if fb[y] < ob - 1:
+                    m[iB(y, fb[y])] = 1.0
+            for x in range(ia):
+                for y in range(ib):
+                    if fa[x] < oa - 1 and fb[y] < ob - 1:
+                        m[iAB(x, y, fa[x], fb[y])] = 1.0
+            pts.append(m)
+    return np.array(pts)
+
+
+def local_bound(sc: Scenario, cg: np.ndarray) -> np.ndarray:
+    """Exact local bound of each CG vector in a (B, n_cg) batch."""
+    return (np.atleast_2d(cg) @ deterministic_points(sc).T).max(axis=1)

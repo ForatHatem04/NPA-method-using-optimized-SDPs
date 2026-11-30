@@ -303,13 +303,80 @@ screen16 0.38 s (300 iterations, coarse bounds); FP64 eigh 6.81 s.
 now in both presets. On A100/H100, `poly-single-tf32` (TF32 tensor cores) vs
 `poly-single` (true FP32) is another point on the precision axis.
 
+### 2026-11-30 · Census driver; local bounds; batch sharding over devices
+
+**Local bound** (`builder.local_bound`): maximum over all deterministic
+strategies (16 / 64 / 81 for 2222 / 3322 / CGLMP₃). Checked: CHSH 2, I3322 0,
+CGLMP₃ 2.
+
+**Census driver** (`bench/census.py`): random inequalities, then stages
+FP16 level-1 screen → L1 → L1+AB → L2 in FP32. Each stage runs only on
+undecided instances. An instance is settled when its certified bound ≤ L + δ,
+with δ = 1e-4 × (local range). Sub-batches are padded to powers of two so the
+compiled solvers are reused. Per-instance data goes to `results/*.npz`, the
+summary to the run log.
+
+**First census, 3322, 256 Gaussian full-probability inequalities** (laptop CPU) *(not in log)*
+- Settled by stage: screen 2%, L1 30%, L1+AB 64%, L2 3%; 3 undecided.
+- The 3 undecided were **artifacts**. Solved tightly (FP64, tol 1e-10, and
+  Clarabel), each level-2 bound equals L within 1e-9. FP32 at tol 1e-5 leaves
+  bounds about 1e-4 relative above the truth, the same size as δ. **Fix needed:**
+  a final FP64 tight stage for the few undecided instances (an FP16 → FP32 →
+  FP64 ladder).
+- The FP16 screen settled only 2%: at δ = 1e-4 its bounds (~1e-2 loose) are too
+  coarse. Screening only pays off when δ is large or the margin is large.
+
+**Which random inequalities violate?** (level 1+AB, tol 1e-6, 512 each)
+
+| Scenario | Full-probability N(0,1) | Correlator-only N(0,1) (XOR games) |
+|---|---|---|
+| 2222 | 0.0% | 21.7% (>1e-3 of range) |
+| 3322 | 0.0% | 50.6% |
+
+Consistent with "quantum beats classical in almost any XOR game" (Ambainis
+et al. 2012). But level 1 is exact for XOR games (Tsirelson), so there are no
+hierarchy gaps there. **Marginal-strength sweep** (3322, correlators plus λ ×
+marginals, 256 instances; the run was killed after two λ values):
+
+| λ | Violating | Gap L1−L1AB (rel., median among violating) | Gap L1AB−L2 |
+|---|---|---|---|
+| 0 | 50.4% | −2.9e-6 (≈0, Tsirelson: correct) | ≈0 |
+| 0.5 | 4.7% | 3.5e-2 | ≈0 |
+
+→ Candidate science plot: violation fraction and hierarchy gaps against λ.
+
+**Batch sharding** (`BatchedADMM(..., devices=...)`, `parallel/devices.py`,
+`--devices all --cpu-devices auto`): the batch is split over devices with
+`jax.shard_map` (one slice per device, no communication) and padded to a
+multiple of the device count. On CPU, XLA's batched `eigh` loops over the
+matrices one at a time (1.3 cores busy), so all earlier laptop `eigh` timings
+were effectively single-core. `OMP_NUM_THREADS` has no effect on JAX. The same
+code splits a batch over several GPUs (e.g. Kaggle T4×2). Test: 4 CPU devices,
+B = 10, gives identical iterations and values to 1 device.
+
+I3322 1+AB, B = 1000, laptop (6 cores / 12 threads); timings noisy because
+another job was running *(not in log)*:
+
+| CPU devices | eigh | cores busy | poly-single |
+|---|---|---|---|
+| 1 | 194 s | 1.3 | 155 s |
+| 6 | 60 s | 6.1 | 90 s |
+| 12 | 60 s | 10.1 | 74 s |
+
+- 6 devices is the limit (6 physical cores).
+- Slow instances dominate: median 500 iterations, max 7850. Each device waits
+  for the slowest instance in its slice, so compaction is the next speed-up.
+- **poly-single had 1 of 1000 instances run to max_iter (20000)**, while eigh's
+  max was 7850. Not a perfect drop-in; fall back to eigh for stalled instances.
+
 ---
 
 ## Open issues
 
-1. **Stragglers.** On I3322 level 2 the median is about 1 250 iterations but a
-   few instances need about 12 000, and masking makes the whole batch wait for
-   them. Fix: compaction (Phase 5).
+1. **Stragglers (highest priority).** The median is about 500 iterations but a
+   few instances need about 8 000, and masking makes the whole batch (and each
+   device slice) wait for them. Fix: compaction (Phase 5), and fall back to eigh
+   for poly-single instances that stall.
 2. **Certification cost.** About 30% of the time on CHSH 1 (0.11 s per 1 000
    instances) because certification runs one Python call per instance. Fix:
    a batched `eigvalsh` over the whole batch.
@@ -329,3 +396,6 @@ now in both presets. On A100/H100, `poly-single-tf32` (TF32 tensor cores) vs
    Measure how many instances are settled at each precision.
 9. **Tensor-core shapes:** n = 5–41 is not a multiple of 8/16. Test padding to
    16 or 32 on GPU.
+10. **Census FP64 polish stage** for instances undecided after FP32 (they
+    were all artifacts in the first census).
+11. **Census sampling family:** correlators plus λ × marginals, sweeping λ.

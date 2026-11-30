@@ -25,12 +25,25 @@ from .common import ADMMResult, ADMMSettings
 
 class BatchedADMM:
     def __init__(self, ms: MomentStructure, settings: ADMMSettings | None = None,
-                 dtype=jnp.float32, device=None):
+                 dtype=jnp.float32, device=None, devices=None):
+        """devices: list of JAX devices to split the batch over (e.g. jax.devices()).
+        Instances are independent, so each device runs ADMM on its own slice of the
+        batch with no communication. On CPU, create one device per core with
+        batchnpa.parallel.devices.configure_cpu_devices() before importing JAX.
+        """
         self.ms = ms
         self.settings = st = settings or ADMMSettings()
         self.dtype = jnp.dtype(dtype)
         self.device = device
         self._compiled: dict = {}
+        self.devices = list(devices) if devices is not None and len(devices) > 1 else None
+        self.ndev = len(self.devices) if self.devices else 1
+        if self.devices:
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+            self._mesh = Mesh(np.array(self.devices), ("b",))
+            self._sharding = NamedSharding(self._mesh, P("b"))
+        else:
+            self._sharding = None
 
         n, G = ms.n, ms.G
         cls_flat = jnp.asarray(ms.cls.ravel(), dtype=jnp.int32)
@@ -90,13 +103,20 @@ class BatchedADMM:
             return (X, Z, U, rho, done, iters, r, s)
           return chunk
 
-        self._chunk = jax.jit(make_chunk(make_proj(st.psd_projection, st.poly_dtype)),
-                              donate_argnums=(0,))
+        def wrap(chunk_fn):
+            if self.devices:
+                from jax.sharding import PartitionSpec as P
+                spec = tuple(P("b") for _ in range(8))  # every state array is batch-leading
+                chunk_fn = jax.shard_map(chunk_fn, mesh=self._mesh, in_specs=(spec, P("b"), P()),
+                                         out_specs=spec, check_vma=False)
+            return jax.jit(chunk_fn, donate_argnums=(0,))
+
+        self._chunk = wrap(make_chunk(make_proj(st.psd_projection, st.poly_dtype)))
         # Optional cheap projection (e.g. FP16 polynomial) for the first warm_iters iterations.
         self._warm_chunks = (math.ceil(st.warm_iters / st.check_every)
                              if st.warm_projection and st.warm_iters > 0 else 0)
-        self._warm = (jax.jit(make_chunk(make_proj(st.warm_projection, st.warm_poly_dtype)),
-                              donate_argnums=(0,)) if self._warm_chunks else None)
+        self._warm = (wrap(make_chunk(make_proj(st.warm_projection, st.warm_poly_dtype)))
+                      if self._warm_chunks else None)
         self._compiled_warm: dict = {}
 
     # ------------------------------------------------------------------
@@ -107,18 +127,25 @@ class BatchedADMM:
         state = (X, Z, U, jnp.full((B,), self.settings.rho0, dt),
                  jnp.zeros((B,), bool), jnp.zeros((B,), jnp.int32),
                  jnp.full((B,), jnp.inf, dt), jnp.full((B,), jnp.inf, dt))
-        if self.device is not None:
+        if self._sharding is not None:
+            state = jax.device_put(state, self._sharding)
+        elif self.device is not None:
             state = jax.device_put(state, self.device)
         return state
 
+    def padded_size(self, B: int) -> int:
+        """Batch size actually run: a multiple of the number of devices."""
+        return -(-B // self.ndev) * self.ndev
+
     def compile(self, B: int) -> float:
         """Ahead-of-time compile for batch size B; returns compile seconds."""
+        B = self.padded_size(B)
         if B in self._compiled:
             return 0.0
         t0 = time.perf_counter()
         n = self.ms.n
         state = self._init_state(B)
-        C = jax.ShapeDtypeStruct((B, n, n), self.dtype)
+        C = jax.ShapeDtypeStruct((B, n, n), self.dtype, sharding=self._sharding)
         adapt = jax.ShapeDtypeStruct((), jnp.bool_)
         self._compiled[B] = self._chunk.lower(state, C, adapt).compile()
         if self._warm is not None:
@@ -132,13 +159,19 @@ class BatchedADMM:
         offset = np.zeros(B) if offset is None else np.asarray(offset, dtype=np.float64)
         scale = objective_scale(C_np, st.scale_objective)
         compile_time = self.compile(B)
-        kernel = self._compiled[B]
-        warm = self._compiled_warm.get(B)
+        Bp = self.padded_size(B)
+        kernel = self._compiled[Bp]
+        warm = self._compiled_warm.get(Bp)
 
-        Cd = jnp.asarray(C_np / scale[:, None, None], self.dtype)
-        if self.device is not None:
+        Cs = C_np / scale[:, None, None]
+        if Bp > B:  # pad with copies of instance 0 so every device gets an equal slice
+            Cs = np.concatenate([Cs, np.repeat(Cs[:1], Bp - B, 0)])
+        Cd = jnp.asarray(Cs, self.dtype)
+        if self._sharding is not None:
+            Cd = jax.device_put(Cd, self._sharding)
+        elif self.device is not None:
             Cd = jax.device_put(Cd, self.device)
-        state = self._init_state(B)
+        state = self._init_state(Bp)
         jax.block_until_ready((Cd, state))
 
         t0 = time.perf_counter()
@@ -157,7 +190,7 @@ class BatchedADMM:
         state = jax.block_until_ready(state)
         solve_time = time.perf_counter() - t0
 
-        X, Z, U, rho, done, iters, r, s = (np.asarray(a) for a in state)
+        X, Z, U, rho, done, iters, r, s = (np.asarray(a)[:B] for a in state)
         primal = np.einsum("bij,bij->b", C_np, X.astype(np.float64)) + offset
         return ADMMResult(X=X, Z=Z, U=U, rho=rho, iters=iters, converged=done, r_rel=r, s_rel=s,
                           primal_value=primal, scale=scale, solve_time=solve_time,
@@ -167,4 +200,5 @@ class BatchedADMM:
                                 "matmul_precision": st.matmul_precision,
                                 "warm": [st.warm_projection, st.warm_poly_dtype, st.warm_iters]
                                 if self._warm_chunks else None,
-                                "device": str(jax.devices()[0] if self.device is None else self.device)})
+                                "device": str(jax.devices()[0] if self.device is None else self.device),
+                                "n_devices": self.ndev})

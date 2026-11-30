@@ -1,0 +1,211 @@
+"""NPA hierarchy census: certified bounds for many random Bell inequalities.
+
+    python -m batchnpa.bench.census --scenario 3322 --n 100000 --chunk 4096 --log --label t4-census
+
+Pipeline per chunk of random inequalities (instance i uses seed base + i):
+
+  local bound L (exact, by enumerating deterministic strategies)
+  stage "screen": level 1, FP16 polynomial projection, fixed 300 iterations
+  stage "L1"    : level 1,    FP32, to tolerance
+  stage "L1+AB" : level 1+AB, FP32, to tolerance
+  stage "L2"    : level 2,    FP32, to tolerance
+
+Each stage runs only on instances still *undecided*. An instance is settled
+when its certified upper bound b satisfies b <= L + delta, which certifies that
+any quantum violation is below delta. Here delta = delta_rel * (L - L_min), with
+L_min the minimum over deterministic strategies, so delta is relative to the
+inequality's own local range. Higher NPA levels only lower the bound, so a
+settled instance needs no further stages. Instances still undecided after the
+last stage are candidate violations; for them we keep the certified bound at
+every level (hierarchy gaps).
+
+Results: per-instance arrays in results/census_<label>.npz (git-ignored), and a
+summary (fractions settled per stage, time per stage, gap statistics) in the
+run log.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+SCEN = {"3322": (3, 3, 2, 2), "cglmp3": (2, 2, 3, 3), "chsh": (2, 2, 2, 2)}
+
+
+def _bucket(B: int, minimum: int = 16) -> int:
+    """Next power of two >= B: a few compiled batch sizes instead of one per size."""
+    return max(minimum, 1 << (B - 1).bit_length())
+
+
+class StageRunner:
+    def __init__(self, sc, dtype, devices=None):
+        self.sc, self.dtype, self.devices = sc, dtype, devices
+        self._ms, self._solvers = {}, {}
+
+    def ms(self, level):
+        from ..builder import build_moment_structure
+        if level not in self._ms:
+            self._ms[level] = build_moment_structure(self.sc, level)
+        return self._ms[level]
+
+    def run(self, name, level, st, cg, workers=None):
+        import jax.numpy as jnp
+        from ..builder import objective_matrices
+        from ..certify import certify_batch
+        from ..solvers.admm_jax import BatchedADMM
+
+        ms = self.ms(level)
+        C, off = objective_matrices(ms, cg)
+        B = len(cg)
+        P = _bucket(B)
+        if P > B:  # pad with copies of instance 0; discarded afterwards
+            C = np.concatenate([C, np.repeat(C[:1], P - B, 0)])
+            off = np.concatenate([off, np.repeat(off[:1], P - B)])
+        key = (name, level)
+        if key not in self._solvers:
+            self._solvers[key] = BatchedADMM(ms, st, dtype=getattr(jnp, self.dtype),
+                                             devices=self.devices)
+        res = self._solvers[key].solve(C, off)
+        t0 = time.perf_counter()
+        cert = certify_batch(ms, C[:B], off[:B], res.dual_matrix[:B], workers=workers)
+        cert_s = time.perf_counter() - t0
+        return {"bound": cert["bound"], "iters": res.iters[:B], "converged": res.converged[:B],
+                "solve_s": res.solve_time, "compile_s": res.compile_time, "certify_s": cert_s,
+                "padded_to": P}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--scenario", default="3322", choices=sorted(SCEN))
+    p.add_argument("--n", type=int, default=4096, help="number of random inequalities")
+    p.add_argument("--chunk", type=int, default=4096)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--levels", default="1,1+AB,2")
+    p.add_argument("--no-screen", action="store_true", help="skip the FP16 screening stage")
+    p.add_argument("--screen-iters", type=int, default=300)
+    p.add_argument("--projection", default="poly-single", choices=["eigh", "poly-single"])
+    p.add_argument("--tol", type=float, default=1e-5)
+    p.add_argument("--max-iter", type=int, default=20000)
+    p.add_argument("--delta-rel", type=float, default=1e-4,
+                   help="settle if bound <= L + delta_rel * local range")
+    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--out", default=None, help="npz path (default results/census_<label>.npz)")
+    p.add_argument("--devices", default="1",
+                   help="split each batch over devices: 1, all, or a count (GPUs, or CPU devices)")
+    p.add_argument("--cpu-devices", default=None,
+                   help="expose the CPU as N JAX devices ('auto' = usable cores); use with --devices all")
+    p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH")
+    p.add_argument("--label", default="")
+    args = p.parse_args(argv)
+
+    if args.cpu_devices:
+        from ..parallel.devices import configure_cpu_devices
+        configure_cpu_devices(args.cpu_devices)
+    import jax
+    from ..builder import Scenario, deterministic_points, random_batch
+    from ..solvers import ADMMSettings
+    from .runlog import append_run
+
+    sc = Scenario(*SCEN[args.scenario])
+    levels = args.levels.split(",")
+    screen_st = ADMMSettings(tol=args.tol, max_iter=args.screen_iters,
+                             psd_projection="poly-half", poly_dtype="float16")
+    refine_st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, psd_projection=args.projection,
+                             matmul_precision="highest" if args.projection != "eigh" else None)
+    stages = ([] if args.no_screen else [("screen", levels[0], screen_st)])
+    stages += [(f"L{lvl}", lvl, refine_st) for lvl in levels]
+    names = [s[0] for s in stages]
+
+    from ..parallel.devices import batch_devices
+    runner = StageRunner(sc, "float32", devices=batch_devices(args.devices))
+    D = deterministic_points(sc)
+    N = args.n
+    out = {k: np.full(N, np.nan) for k in ["local", "local_min"] + [f"bound_{n}" for n in names]}
+    iters = {n: np.zeros(N, np.int32) for n in names}
+    settled_at = np.full(N, -1, np.int16)   # index into names; -1 = undecided after last stage
+    stats = {n: {"instances": 0, "settled": 0, "solve_s": 0.0, "certify_s": 0.0, "compile_s": 0.0,
+                 "padded_instances": 0} for n in names}
+
+    print(f"# devices: {[f'{d} {d.device_kind}' for d in jax.devices()]}", flush=True)
+    t_start = time.perf_counter()
+    for start in range(0, N, args.chunk):
+        m = min(args.chunk, N - start)
+        sl = slice(start, start + m)
+        cg = random_batch(sc, m, seed_base=args.seed, start=start)
+        vals = cg @ D.T
+        L, Lmin = vals.max(1), vals.min(1)
+        out["local"][sl], out["local_min"][sl] = L, Lmin
+        delta = args.delta_rel * (L - Lmin)
+        active = np.ones(m, bool)
+        for si, (name, level, st) in enumerate(stages):
+            idx = np.flatnonzero(active)
+            if idx.size == 0:
+                break
+            r = runner.run(name, level, st, cg[idx], workers=args.workers)
+            out[f"bound_{name}"][start + idx] = r["bound"]
+            iters[name][start + idx] = r["iters"]
+            ok = r["bound"] <= L[idx] + delta[idx]
+            settled_at[start + idx[ok]] = si
+            active[idx[ok]] = False
+            s = stats[name]
+            s["instances"] += int(idx.size); s["settled"] += int(ok.sum())
+            s["padded_instances"] += int(r["padded_to"])
+            for k in ("solve_s", "certify_s", "compile_s"):
+                s[k] += r[k]
+        done = start + m
+        print(f"[{done:>8d}/{N}] undecided after all stages: {int((settled_at[:done] < 0).sum())}  "
+              f"elapsed {time.perf_counter() - t_start:7.1f}s", flush=True)
+    wall = time.perf_counter() - t_start
+
+    # ---------------- summary ----------------
+    rng_ = out["local"] - out["local_min"]
+    cand = settled_at < 0
+    summary = {
+        "scenario": args.scenario, "n": N, "n_devices": len(runner.devices) if runner.devices else 1, "levels": levels, "stages": names,
+        "delta_rel": args.delta_rel, "projection": args.projection, "tol": args.tol,
+        "wall_s": wall,
+        "compile_s_total": sum(s["compile_s"] for s in stats.values()),
+        "instances_per_s_excl_compile": N / max(1e-9, wall - sum(s["compile_s"] for s in stats.values())),
+        "stages_detail": stats,
+        "settled_fraction_by_stage": {n: float(np.mean(settled_at == i)) for i, n in enumerate(names)},
+        "candidate_violation_fraction": float(cand.mean()),
+    }
+    last = f"bound_{names[-1]}"
+    if cand.any():
+        viol = (out[last][cand] - out["local"][cand]) / rng_[cand]
+        summary["candidate_violation_rel"] = {q: float(np.percentile(viol, p))
+                                              for q, p in [("p50", 50), ("p90", 90), ("max", 100)]}
+    for a, b in zip(levels[:-1], levels[1:]):  # hierarchy gaps where both levels ran
+        ba, bb = out[f"bound_L{a}"], out[f"bound_L{b}"]
+        both = np.isfinite(ba) & np.isfinite(bb)
+        if both.any():
+            gap = (ba[both] - bb[both]) / rng_[both]
+            summary[f"gap_rel_L{a}_minus_L{b}"] = {
+                "count": int(both.sum()), "p50": float(np.median(gap)),
+                "p90": float(np.percentile(gap, 90)), "max": float(gap.max()),
+                "frac_below_1e-4": float(np.mean(gap < 1e-4)),
+            }
+    print(json.dumps(summary, indent=2))
+
+    label = args.label or f"census-{args.scenario}-{N}"
+    path = Path(args.out) if args.out else Path("results") / f"census_{label}.npz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **out, settled_at=settled_at, stage_names=np.array(names),
+                        **{f"iters_{n}": v for n, v in iters.items()},
+                        seed=args.seed, scenario=args.scenario)
+    print(f"# per-instance results: {path}")
+    if args.log is not None:
+        rid = append_run("census", {"args": vars(args), "screen": dataclasses.asdict(screen_st),
+                                    "refine": dataclasses.asdict(refine_st)},
+                         {**summary, "npz": str(path)}, label=label,
+                         path=args.log or None, argv=argv)
+        print(f"# logged run {rid}")
+    return summary
+
+
+if __name__ == "__main__":
+    main()

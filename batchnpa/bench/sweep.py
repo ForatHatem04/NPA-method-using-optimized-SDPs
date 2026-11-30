@@ -69,7 +69,9 @@ def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
     st = ADMMSettings(tol=args.tol, check_every=args.check_every, **kw)
     skey = (name, level, dtype, proj)
     if skey not in solver_cache:
-        solver_cache[skey] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype))
+        from ..parallel.devices import batch_devices
+        solver_cache[skey] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype),
+                                         devices=batch_devices(args.devices))
     solver = solver_cache[skey]
 
     compile_s = solver.compile(B)
@@ -90,6 +92,7 @@ def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
         "case": name, "level": ms.level, "n": ms.n, "groups": ms.G, "batch": B, "dtype": dtype,
         "projection": proj, "admm": dataclasses.asdict(st),
         "device": str(jax.devices()[0].device_kind),
+        "n_devices": solver.ndev,
         "compile_s": compile_s,
         "solve_s_median": solve_med,
         "solve_s_min": float(np.min(times)), "solve_s_max": float(np.max(times)),
@@ -124,6 +127,10 @@ def main(argv=None):
     p.add_argument("--max-iter", type=int, default=20000)
     p.add_argument("--check-every", type=int, default=50)
     p.add_argument("--workers", type=int, default=None, help="certification threads")
+    p.add_argument("--devices", default="1",
+                   help="split each batch over devices: 1, all, or a count (GPUs, or CPU devices)")
+    p.add_argument("--cpu-devices", default=None,
+                   help="expose the CPU as N JAX devices ('auto' = usable cores); use with --devices all")
     p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH")
     p.add_argument("--label", default="")
     args = p.parse_args(argv)
@@ -132,6 +139,9 @@ def main(argv=None):
         if getattr(args, k) is None:
             setattr(args, k, preset[k])
 
+    if args.cpu_devices:
+        from ..parallel.devices import configure_cpu_devices
+        configure_cpu_devices(args.cpu_devices)
     dtypes = args.dtypes.split(",")
     import jax
     if "float64" in dtypes:
