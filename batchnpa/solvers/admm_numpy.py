@@ -61,6 +61,11 @@ def solve(ms: MomentStructure, C: np.ndarray, offset: np.ndarray | None = None,
     r = np.full(B, np.inf)
     s = np.full(B, np.inf)
     a = st.relax
+    if st.psd_projection == "eigh":
+        project = proj_psd
+    else:
+        from .polyproj import proj_psd_poly_numpy
+        project = lambda V: proj_psd_poly_numpy(V, st.psd_projection, st.poly_dtype)
     next_adapt, interval = st.check_every, float(st.check_every)
 
     t0 = time.perf_counter()
@@ -71,7 +76,7 @@ def solve(ms: MomentStructure, C: np.ndarray, offset: np.ndarray | None = None,
         Ca, Za, Ua, rh = C[act], Z[act], U[act], rho[act]
         Xn = proj_affine(Za - Ua + Ca / rh[:, None, None], ms)
         Xh = Xn if a == 1.0 else a * Xn + (1.0 - a) * Za
-        Zn = proj_psd(Xh + Ua)
+        Zn = project(Xh + Ua)
         Un = Ua + Xh - Zn
         r[act] = _fro(Xn - Zn) / np.maximum(1.0, np.maximum(_fro(Xn), _fro(Zn)))
         s[act] = rh * _fro(Zn - Za) / np.maximum(1.0, rh * _fro(Un))
@@ -94,4 +99,5 @@ def solve(ms: MomentStructure, C: np.ndarray, offset: np.ndarray | None = None,
     primal = np.einsum("bij,bij->b", C_orig, X.astype(np.float64)) + offset
     return ADMMResult(X=X, Z=Z, U=U, rho=rho, iters=iters, converged=done, r_rel=r, s_rel=s,
                       primal_value=primal, scale=scale, solve_time=solve_time,
-                      meta={"backend": "numpy", "dtype": np.dtype(dtype).name})
+                      meta={"backend": "numpy", "dtype": np.dtype(dtype).name,
+                            "psd_projection": st.psd_projection, "poly_dtype": st.poly_dtype})

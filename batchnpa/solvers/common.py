@@ -35,6 +35,10 @@ class ADMMSettings:
     adapt_growth: float = 2.0
     relax: float = 1.0          # over-relaxation alpha in (0, 2)
     scale_objective: bool = True  # solve with C / ||C||_F, undo for the dual
+    # PSD projection: "eigh" (exact), or factorization-free composite polynomial
+    # filtering (Kang et al. 2025): "poly-single" (31 GEMMs) / "poly-half" (22 GEMMs).
+    psd_projection: str = "eigh"
+    poly_dtype: str | None = None  # compute dtype for poly (e.g. "float16"); None = solver dtype
 
 
 @dataclass
