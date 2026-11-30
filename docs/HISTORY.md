@@ -524,6 +524,33 @@ stage on unsettled instances; and use higher levels as a GPU stress test.
   TF32 / FP16; `--fixed-iters 200`. Rows report `ms_per_batch_iter` and
   `slot_iters_per_s`.
 
+### 2026-11-30 · T4 masking vs compaction, complete (`modal-t4-fixes`, 48 configs, commit `8e1890a`)
+
+Certified bounds/s (J/bound); compaction uses B/4 slots; FP32, tol 1e-5.
+
+| Case (n) | B | eigh mask | eigh compact | poly mask | poly compact | best vs eigh mask |
+|---|---|---|---|---|---|---|
+| I3322 1+AB (16) | 4096 | 141 (0.49) | 481 (0.14) | 234 (0.29) | **523 (0.12)** | 3.7× |
+| CGLMP₃ 1+AB (25) | 4096 | 45 (1.55) | 159 (0.44) | 113 (0.60) | **235 (0.28)** | 5.2× |
+| I3322 L2 (28) | 4096 | 18 (3.91) | 57 (1.22) | 65 (1.06) | **84 (0.82)** | 4.7× |
+| CGLMP₃ L2 (41) | 4096 | 5.2 (13.1) | 18.4 (3.78) | 40 (1.68) | **61 (1.10)** | 11.8× |
+
+- Compaction gives 1.5–4.3× on every converging configuration; FP16 screening
+  (fixed 300 iterations) is unaffected, as expected.
+- **The polynomial projection wins end to end from n = 25 upward, and the
+  margin grows with n:** at n = 41, 3.3× over eigh, both with compaction.
+- Combined (compaction + polynomial + fallback): 3.7–11.8× over plain eigh
+  masking; energy per bound falls 4–12×.
+- **0.1 % of I3322 L2 instances do not converge in 20 000 iterations even with
+  eigh**: genuinely hard instances; their bounds are certified but looser.
+- **The fallback threshold is too aggressive at higher levels.** At L2 the
+  90th-percentile instance needs ≈4000 iterations > fallback_after = 3000, so
+  12 % of instances (484/4096) moved to eigh, and the rescue took ≈25 s of
+  ≈49 s. Next: evict on *stagnation* (no residual progress) instead of a fixed
+  count, or scale the threshold with the level.
+- Per-iteration costs cannot be read off these rows cleanly (the rescue's eigh
+  iterations are mixed in); the fixed-iteration `stress` sweep measures them.
+
 ---
 
 ## Open issues
@@ -554,3 +581,4 @@ stage on unsettled instances; and use higher levels as a GPU stress test.
     50 000 iterations): consider Anderson acceleration or warm starts from the
     previous level (lower levels are leading principal submatrices).
 15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
+16. **Stagnation-based fallback** instead of a fixed fallback_after (see the T4 L2 rows).
