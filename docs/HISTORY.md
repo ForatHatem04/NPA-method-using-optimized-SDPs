@@ -444,6 +444,86 @@ settled by precision. Smoke test, λ = 0.5, n = 128: settled screen 1 %, L1 27 %
 L1+AB 59 %, L2 5 %, polish 2 % (2 of 5 borderline were FP32 artifacts);
 candidate violations 7 %.
 
+### 2026-11-30 · T4 confirms compaction · Modal sweep `modal-t4-fixes` (commit `8e1890a`)
+
+| T4, I3322 1+AB, B = 4096 | masking | compaction (slots = B/4) |
+|---|---|---|
+| eigh | 140.5 bounds/s, 0.494 J/bound | **481 bounds/s, 0.143 J/bound** (3.4×) |
+| poly-single (+ eigh fallback, 61 evicted) | 234 bounds/s | **523 bounds/s, 0.124 J/bound** |
+| certification | 0.06 s (was 0.94 s before batching) | |
+
+Before the fixes, poly-single at B = 4096 managed 38 bounds/s, so the fallback
+plus compaction gives a 14× improvement. FP16 screening reaches 6187–6522
+bounds/s (coarse bounds). Remaining rows (I3322 L2, CGLMP₃ L2) are in the run log.
+
+### 2026-11-30 · λ census (3322, correlators + λ × marginals, 512 per λ, CPU, 6 devices)
+
+Runs `2eb03bb94717`, `c7516c66defc`, `ff25af8cbc93`, `af5beb5c336a`,
+`c9cb4ba20075`, `c68025f08df1`. These are marked `dirty` only because docs had
+uncommitted edits; the code was at `8e1890a`. The dirty flag now ignores docs.
+
+| λ | violating | gap L1−L1AB (median, rel.) | gap L1AB−L2 (median / max) | wall |
+|---|---|---|---|---|
+| 0 | 54.5 % | −6e-5 (≈0, Tsirelson) | ≈0 / 1.3e-4 | 358 s |
+| 0.25 | 13.7 % | 1.3e-2 | −2e-5 / 7.6e-4 | 204 s |
+| 0.5 | 5.1 % | 1.7e-2 | 4e-5 / 3.3e-4 | 107 s |
+| 1 | 2.5 % | 2.1e-2 | 2e-5 / 1.8e-4 | 102 s |
+| 2 | 0.6 % | 1.4e-2 | 7e-5 / 2.2e-4 | 24 s |
+| 4 | 0.0 % | 6.7e-3 | 1e-6 / 1.6e-4 | 20 s |
+
+- The violation fraction falls monotonically as marginals grow.
+- Marginals break level-1 exactness at once (a gap of ~1–2 % of the range).
+- The L1AB−L2 gap is at the FP32 noise floor (the λ = 0 control shows ±1e-4).
+  Resolving it needs tighter (FP64) re-solves of those instances.
+
+### 2026-11-30 · HPC methods (merge `72e8412`, from branch `hpc-methods` `90e0cb0`)
+
+Applied from the user's checklist (★ = flagged as key):
+
+| Method | Implementation |
+|---|---|
+| ★ batched linear algebra, ★ JIT fusion, contiguous (B,n,n) | already in place |
+| keep data on device | only finished slots copied to host (on-device gather, power-of-two buckets); Z only when the fallback needs it |
+| asynchronous execution | one chunk always in flight: host reads chunk k's flags while chunk k+1 runs (decisions lag one chunk; finished slots are frozen, so this is safe) |
+| ★ pipelining | `BatchedADMM.solve_certify`: finished instances certified on CPU threads during the solve (identical bounds, tested); census generates the next chunk in a background thread; generation vectorized (4×) |
+| checkpoint/restart | census: atomic checkpoint per chunk, `--resume` (rejects changed settings; resumed == uninterrupted, tested). Sweep: `--out --resume` skips finished configurations |
+| warm-up | `warmup(B)` runs every compiled kernel once on dummy data (same B), including the eigh rescue solver; rescue batches rounded to powers of two; compile time kept out of solve time |
+| per-precision tolerance | `--tol-by-dtype` (default: the same target for all, for fair speed comparisons) |
+| ★ profiling / roofline | `--profile DIR` (JAX trace); XLA cost analysis per kernel (FLOPs and bytes **per iteration**, since XLA counts a loop body once; checked: 308 kFLOP vs ≈254 kFLOP analytic for poly n = 16); `bench/roofline.py` against nominal peaks (T4 … H100, A100 40/80 GB distinguished) |
+| energy | NVML (GPU) already; RAPL (CPU) added. On the laptop RAPL needs `sudo chmod o+r /sys/class/powercap/intel-rapl:*/energy_uj` |
+| Modal robustness | Volume `batchnpa-results`, committed after every configuration; in-process sweep with resume; `cpu=8`; `spawn` + `fetch`; launch with `modal run --detach bench_remote/modal_app.py::main` |
+| CUDA Graphs | deferred: XLA manages command buffers; A/B its flags on GPU later |
+| MPI, dynamic scheduling across ranks, NUMA, bucketing | deferred (Phase 6/7) |
+| ★ symmetry reduction, Anderson acceleration, warm start from lower levels | deferred (algorithmic work) |
+
+### 2026-11-30 · Higher NPA levels (`d837f43`)
+
+The user decided to keep 1, 1+AB and 2 as the core; add one higher census
+stage on unsettled instances; and use higher levels as a GPU stress test.
+
+- General level syntax: an integer k, or terms like `1+AB+AAB+ABB`.
+
+| Scenario | 1 | 1+AB | 2 | 1+AB+AAB+ABB | 3 |
+|---|---|---|---|---|---|
+| 2222 | 5 | 9 | 13 | 17 | 25 |
+| 3322 | 7 | 16 | 28 | **52** | **88** |
+| 2233 | 9 | 25 | 41 | **89** | **137** |
+
+- Correctness (Clarabel): I3322 level 3 = **0.2508757** (literature 0.250876);
+  1+AB+AAB+ABB = 0.2508896. BatchNPA (FP32, 50 000 iterations, tol 1e-7 not
+  reached) gives valid but looser bounds: 0.2509319 and 0.2511499.
+- **Memory is not the constraint on a T4** (XLA memory analysis, P = 64,
+  including the in-flight state copy): 0.04 (n = 28) … 0.41 (n = 88) … 1.00
+  (n = 137) MiB/slot for eigh, 0.07 … 0.65 … 1.58 for poly-single. 4096
+  slots at n = 137 need ≈ 6.5 GB of 16 GB. The GPU eigh workspace is extra but
+  small. **Time per iteration is the constraint**, so the stress test uses a
+  fixed iteration count.
+- Census default levels: 1, 1+AB, 2, 1+AB+AAB+ABB (the last runs only on
+  instances undecided after L2; 8 of 96 in a smoke test).
+- Sweep `stress` preset: n = 28, 41, 52, 88, 89, 137; eigh / poly-single /
+  TF32 / FP16; `--fixed-iters 200`. Rows report `ms_per_batch_iter` and
+  `slot_iters_per_s`.
+
 ---
 
 ## Open issues
@@ -468,3 +548,9 @@ candidate violations 7 %.
    16 or 32 on GPU.
 10. ~~Census FP64 polish stage~~ and 11. ~~λ family~~: done (`8e1890a`); λ sweep running.
 12. **Projection crossover on tensor-core GPUs** (A100/H100, n = 41).
+13. **Resolve L1AB vs L2 gaps** below the FP32 noise floor: FP64 tight re-solves of
+    the candidate instances at both levels.
+14. **Higher levels converge slowly** (n = 52–88 did not reach tol 1e-7 in
+    50 000 iterations): consider Anderson acceleration or warm starts from the
+    previous level (lower levels are leading principal submatrices).
+15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
