@@ -75,6 +75,7 @@ class BatchedADMM:
             self._sharding = None
         self._compiled: dict = {}
         self._rescue: BatchedADMM | None = None
+        self._pow2_slots = False
         self.uses_fallback = st.psd_projection != "eigh" and st.fallback_after is not None
         self.limit = min(st.max_iter, st.fallback_after) if self.uses_fallback else st.max_iter
 
@@ -143,7 +144,9 @@ class BatchedADMM:
                 spec = tuple(P("b") for _ in range(8))  # every state array is slot-leading
                 chunk_fn = jax.shard_map(chunk_fn, mesh=self._mesh, in_specs=(spec, P("b")),
                                          out_specs=spec, check_vma=False)
-            return jax.jit(chunk_fn, donate_argnums=(0,))
+            # No donation: the previous state must stay readable while the next chunk runs
+            # (one chunk in flight); costs one extra copy of the state in device memory.
+            return jax.jit(chunk_fn)
 
         rho0 = jnp.asarray(st.rho0, dt)
         inf = jnp.asarray(jnp.inf, dt)
@@ -158,6 +161,15 @@ class BatchedADMM:
                      jnp.where(new, itersi, iters), jnp.where(new, inf, r), jnp.where(new, inf, s)),
                     jnp.where(m3, Cnew, C))
 
+        want_z = self.uses_fallback
+
+        def gather(state, idx):
+            """Copy only the selected slots (idx: fixed-size, padded) for the host."""
+            X, Z, U, rho, done, iters, r, s = state
+            Zg = Z[idx] if want_z else jnp.zeros((idx.shape[0], 1, 1), dt)
+            return X[idx], Zg, U[idx], rho[idx], iters[idx], r[idx], s[idx]
+
+        self._gather = jax.jit(gather)
         self._chunk = wrap(make_chunk(make_proj(st.psd_projection, st.poly_dtype)))
         self._refill = jax.jit(refill, donate_argnums=(0, 1))
         self._rho0 = rho0
@@ -180,7 +192,56 @@ class BatchedADMM:
         """Slot count used for a batch of B: min(slots, B), rounded up to a multiple of
         the number of devices."""
         P = B if self.settings.slots is None else min(self.settings.slots, B)
+        if self._pow2_slots:  # rescue solver: few distinct shapes -> few compilations
+            P = 1 << max(0, (P - 1).bit_length())
         return -(-P // self.ndev) * self.ndev
+
+    @staticmethod
+    def _buckets(P: int):
+        """Gather sizes: powers of two below P, and P itself."""
+        out, b = [], 1
+        while b < P:
+            out.append(b)
+            b *= 2
+        return out + [P]
+
+    def warmup(self, B: int) -> float:
+        """Run every compiled kernel for batch B once on dummy data (one 50-iteration
+        chunk, a refill, a gather) so first-call costs (GPU autotuning, allocation,
+        first transfers) stay out of timed solves. Same batch size, same kernels.
+        Returns seconds."""
+        t0 = time.perf_counter()
+        self.compile(B)
+        P = self.padded_size(B)
+        K = self._compiled[P]
+        n, dt = self.ms.n, self.dtype
+        state = self._zero_state(P)
+        Cd = self._put(np.zeros((P, n, n), dt))
+        mask = self._put(np.zeros(P, bool))
+        z = self._put(np.zeros((P, n, n), dt))
+        state, Cd = K["refill"](state, Cd, mask, mask, z, self._put(np.zeros((P, n, n), dt)),
+                                self._put(np.zeros((P, n, n), dt)), self._put(np.zeros((P, n, n), dt)),
+                                self._put(np.full(P, self.settings.rho0, dt)), self._put(np.zeros(P, np.int32)))
+        state = K["chunk"](state, Cd)
+        if "warm" in K:
+            state = K["warm"](state, Cd)
+        for b, g in K["gather"].items():
+            jax.block_until_ready(g(state, self._put_replicated(np.zeros(b, np.int32))))
+        jax.block_until_ready(state)
+        if self.uses_fallback:  # warm the eigh rescue solver for the likely small batch sizes
+            rescue = self._rescue_solver()
+            b = 1
+            while b <= min(64, B):
+                rescue.warmup(b)
+                b *= 2
+        return time.perf_counter() - t0
+
+    def cost(self, B: int):
+        """XLA cost analysis of the chunk kernel for batch B: {'flops', 'bytes'} or None.
+        XLA counts a loop body once, so these are per ADMM iteration over all P slots.
+        Custom calls (e.g. cuSOLVER eigh) may count as zero FLOPs."""
+        self.compile(B)
+        return self._compiled[self.padded_size(B)].get("cost")
 
     def _zero_state(self, P: int):
         n, dt = self.ms.n, self.dtype
@@ -206,21 +267,38 @@ class BatchedADMM:
                                                 sds((P,), dt), sds((P,), jnp.int32)).compile()}
         if self._warm is not None:
             kernels["warm"] = self._warm.lower(state, C).compile()
+        kernels["gather"] = {b: self._gather.lower(state, jax.ShapeDtypeStruct((b,), jnp.int32)).compile()
+                             for b in self._buckets(P)}
+        try:  # XLA's own count of FLOPs / bytes for one chunk (check_every iterations, P slots)
+            ca = kernels["chunk"].cost_analysis()
+            ca = ca[0] if isinstance(ca, (list, tuple)) else ca
+            kernels["cost"] = {"flops": float(ca.get("flops", 0.0)),
+                               "bytes": float(ca.get("bytes accessed", 0.0))}
+        except Exception:
+            kernels["cost"] = None
         self._compiled[P] = kernels
         return time.perf_counter() - t0
 
     # ------------------------------------------------------------------
-    def _run(self, Cs: np.ndarray, init: dict | None = None) -> dict:
-        """Solve scaled objectives Cs (N, n, n) with compaction; return per-instance arrays."""
+    def _run(self, Cs: np.ndarray, init: dict | None = None, on_harvest=None) -> dict:
+        """Solve scaled objectives Cs (N, n, n) with compaction; return per-instance arrays.
+
+        One chunk is always in flight: chunk k+1 is dispatched before the host reads
+        chunk k's done flags, so host decisions overlap device work. Decisions are one
+        chunk late, which is safe because finished slots are frozen. Only finished
+        slots are copied to the host. on_harvest(ids, out) is called for each set of
+        harvested instances (used to overlap certification with solving).
+        """
         st, n, dt = self.settings, self.ms.n, self.dtype
         N = Cs.shape[0]
         P = self.padded_size(N)
         K = self._compiled[P]
-        out = {"X": np.empty((N, n, n), dt), "Z": np.empty((N, n, n), dt), "U": np.empty((N, n, n), dt),
-               "rho": np.empty(N, dt), "iters": np.empty(N, np.int64),
+        want_z = self.uses_fallback
+        out = {"X": np.empty((N, n, n), dt), "Z": np.empty((N, n, n), dt) if want_z else None,
+               "U": np.empty((N, n, n), dt), "rho": np.empty(N, dt), "iters": np.empty(N, np.int64),
                "r": np.empty(N, dt), "s": np.empty(N, dt)}
         slot = np.full(P, -1)
-        next_i = 0
+        buckets = sorted(K["gather"])
 
         def inits(ids):
             k = len(ids)
@@ -242,10 +320,19 @@ class BatchedADMM:
                                *(self._put(a) for a in arrs))
 
         def harvest(state, which):
-            host = [np.asarray(state[i]) for i in (0, 1, 2, 3, 5, 6, 7)]
-            ids = slot[which]
-            for key, a in zip(("X", "Z", "U", "rho", "iters", "r", "s"), host):
-                out[key][ids] = a[which]
+            sl = np.flatnonzero(which)
+            if sl.size == 0:
+                return
+            b = next(x for x in buckets if x >= sl.size)
+            idx = np.zeros(b, np.int32)
+            idx[: sl.size] = sl
+            g = [np.asarray(a)[: sl.size] for a in K["gather"][b](state, self._put_replicated(idx))]
+            ids = slot[sl]
+            for key, a in zip(("X", "Z", "U", "rho", "iters", "r", "s"), g):
+                if out[key] is not None:
+                    out[key][ids] = a
+            if on_harvest is not None:
+                on_harvest(ids, out)
 
         state = self._zero_state(P)
         Cd = self._put(np.zeros((P, n, n), dt))
@@ -254,37 +341,55 @@ class BatchedADMM:
         slot[first] = first
         next_i = len(first)
 
+        def step(state, chunks):
+            use_warm = ("warm" in K and refills == 0 and init is None and chunks < self._warm_chunks)
+            return (K["warm"] if use_warm else K["chunk"])(state, Cd)
+
         refills, chunks = 0, 0
         min_free = max(1, math.ceil(st.refill_frac * P))
         cap = (st.max_iter // st.check_every + 2) * (math.ceil(N / P) + 1) * 4
+        prev = state
+        state = step(state, chunks)          # chunk 1 in flight
+        chunks += 1
         while chunks < cap:
-            use_warm = "warm" in K and refills == 0 and init is None and chunks < self._warm_chunks
-            state = (K["warm"] if use_warm else K["chunk"])(state, Cd)
+            nxt = step(state, chunks)        # dispatch chunk k+1 (async) ...
             chunks += 1
-            done = np.asarray(state[4])
+            done = np.asarray(state[4])      # ... while reading chunk k's flags
             occ = slot >= 0
             fin = occ & done
             queue = N - next_i
             if not (occ & ~done).any() and queue == 0:
-                harvest(state, fin)
+                harvest(nxt, fin)            # frozen slots are identical in chunk k+1
+                state = nxt
                 break
             if queue > 0 and (fin.sum() >= min_free or not (occ & ~done).any()):
-                harvest(state, fin)
+                harvest(nxt, fin)
                 free = np.flatnonzero(fin)
                 take = free[:queue]
                 ids = np.arange(next_i, next_i + len(take))
                 empty = fin.copy()
                 empty[take] = False
                 slot[free] = -1
-                state, Cd = fill(state, Cd, take, ids, empty)
+                nxt, Cd = fill(nxt, Cd, take, ids, empty)
                 slot[take] = ids
                 next_i += len(take)
                 refills += 1
+            prev, state = state, nxt
+        del prev
         jax.block_until_ready(state)
         out["refills"], out["chunks"], out["slots"] = refills, chunks, P
         return out
 
-    def solve(self, C, offset=None) -> ADMMResult:
+    def _put_replicated(self, x):
+        if self._sharding is not None:
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            return jax.device_put(x, NamedSharding(self._mesh, P()))
+        return self._put(x)
+
+    def solve(self, C, offset=None, on_final=None) -> ADMMResult:
+        """Solve a batch. on_final(ids, Y, C_ids, offset_ids), if given, is called as soon
+        as instances are final (converged, or out of iterations with no fallback left),
+        with their FP64 dual matrices Y = scale * rho * U; see solve_certify."""
         st = self.settings
         C_np = np.asarray(C, dtype=np.float64)
         B = C_np.shape[0]
@@ -293,8 +398,23 @@ class BatchedADMM:
         Cs = (C_np / scale[:, None, None]).astype(self.dtype)
         compile_time = self.compile(B)
 
+        def emit(ids_global, out, local_ids):
+            if on_final is None or len(ids_global) == 0:
+                return
+            Y = ((scale[ids_global] * out["rho"][local_ids].astype(np.float64))[:, None, None]
+                 * out["U"][local_ids].astype(np.float64))
+            on_final(ids_global, Y, C_np[ids_global], offset[ids_global])
+
+        def hook_main(ids, out):
+            if on_final is None:
+                return
+            conv = (out["r"][ids] <= st.tol) & (out["s"][ids] <= st.tol)
+            final = conv | ~(self.uses_fallback & (out["iters"][ids] >= self.limit)
+                             & (self.limit < st.max_iter))
+            emit(ids[final], out, ids[final])
+
         t0 = time.perf_counter()
-        out = self._run(Cs)
+        out = self._run(Cs, on_harvest=hook_main)
         conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
         evicted = np.zeros(B, bool)
         rescue_s = 0.0
@@ -303,19 +423,22 @@ class BatchedADMM:
             if evicted.any():
                 ev = np.flatnonzero(evicted)
                 rescue = self._rescue_solver()
-                compile_time += rescue.compile(len(ev))
+                c_s = rescue.compile(len(ev))
+                compile_time += c_s
+                t0 += c_s  # keep compilation out of the solve time
                 t1 = time.perf_counter()
-                sub = rescue._run(Cs[ev], init={k: out[k][ev] for k in ("X", "Z", "U", "rho", "iters")})
+                sub = rescue._run(Cs[ev], init={k: out[k][ev] for k in ("X", "Z", "U", "rho", "iters")},
+                                  on_harvest=lambda ids, o: emit(ev[ids], o, ids))
                 rescue_s = time.perf_counter() - t1
-                for k in ("X", "Z", "U", "rho", "iters", "r", "s"):
+                for k in ("X", "U", "rho", "iters", "r", "s"):
                     out[k][ev] = sub[k]
                 conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
         solve_time = time.perf_counter() - t0
 
         X = out["X"]
         primal = np.einsum("bij,bij->b", C_np, X.astype(np.float64)) + offset
-        return ADMMResult(X=X, Z=out["Z"], U=out["U"], rho=out["rho"], iters=out["iters"],
-                          converged=conv, r_rel=out["r"], s_rel=out["s"],
+        return ADMMResult(X=X, Z=out["Z"] if out["Z"] is not None else X, U=out["U"], rho=out["rho"],
+                          iters=out["iters"], converged=conv, r_rel=out["r"], s_rel=out["s"],
                           primal_value=primal, scale=scale, solve_time=solve_time,
                           compile_time=compile_time,
                           meta={"backend": "jax", "dtype": self.dtype.name,
@@ -330,10 +453,43 @@ class BatchedADMM:
                                 "device": str(jax.devices()[0] if self.device is None else self.device),
                                 "n_devices": self.ndev})
 
+    def solve_certify(self, C, offset=None, workers: int | None = None):
+        """Solve and certify with overlap: final instances are certified on CPU threads
+        while the device keeps solving the rest (pipelining).
+
+        Returns (ADMMResult, cert dict as from certify_batch, timing dict). timing:
+        total_s (wall clock), tail_s (time spent waiting for certification after the
+        solve finished, i.e. the part not hidden behind device work).
+        """
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+        from ..certify.bounds import _certify_chunk
+
+        B = np.asarray(C).shape[0]
+        keys = ("bound", "dual_value", "lam_max", "eq_residual", "correction")
+        cert = {k: np.full(B, np.nan) for k in keys}
+        pool = ThreadPoolExecutor(max_workers=workers or (os.cpu_count() or 1))
+        futures = []
+
+        def job(ids, Y, Cb, offb):
+            r = _certify_chunk(self.ms, Cb, offb, Y)
+            for k in keys:
+                cert[k][ids] = r[k]
+
+        t0 = time.perf_counter()
+        res = self.solve(C, offset, on_final=lambda *a: futures.append(pool.submit(job, *a)))
+        t1 = time.perf_counter()
+        for f in futures:
+            f.result()
+        pool.shutdown()
+        t2 = time.perf_counter()
+        return res, cert, {"total_s": t2 - t0, "tail_s": t2 - t1, "jobs": len(futures)}
+
     def _rescue_solver(self) -> "BatchedADMM":
         if self._rescue is None:
             st = dataclasses.replace(self.settings, psd_projection="eigh", poly_dtype=None,
                                      warm_projection=None, warm_iters=0, fallback_after=None)
             self._rescue = BatchedADMM(self.ms, st, dtype=self.dtype, device=self.device,
                                        devices=self._devices_arg)
+            self._rescue._pow2_slots = True
         return self._rescue
