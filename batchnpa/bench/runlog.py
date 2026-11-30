@@ -27,6 +27,11 @@ _THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 
 
 def _git() -> dict:
+    # Remote runs (Modal, a copied tree) have no .git: the launcher passes these.
+    if os.environ.get("BATCHNPA_GIT_COMMIT"):
+        return {"commit": os.environ["BATCHNPA_GIT_COMMIT"],
+                "branch": os.environ.get("BATCHNPA_GIT_BRANCH", ""),
+                "dirty": os.environ.get("BATCHNPA_GIT_DIRTY", "0") == "1"}
     root = Path(__file__).resolve().parents[2]
     def run(*a):
         try:
@@ -77,11 +82,15 @@ def environment() -> dict:
     if "jax" in sys.modules:
         try:
             import jax
-            env["jax_devices"] = [str(d) for d in jax.devices()]
+            env["jax_devices"] = [f"{d} ({getattr(d, 'device_kind', '?')})" for d in jax.devices()]
             env["jax_backend"] = jax.default_backend()
             env["jax_x64"] = bool(jax.config.read("jax_enable_x64"))
         except Exception:
             pass
+    from .energy import gpu_info
+    env["gpu"] = gpu_info()
+    if os.environ.get("BATCHNPA_PLATFORM"):  # e.g. "modal", "colab", "kaggle", "cluster:<name>"
+        env["platform"] = os.environ["BATCHNPA_PLATFORM"]
     return env
 
 

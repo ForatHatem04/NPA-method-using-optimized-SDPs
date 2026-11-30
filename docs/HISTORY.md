@@ -39,6 +39,9 @@ from before the run log existed are marked *(not in log)*.
 | Name | CPU | Cores | GPU | Notes |
 |---|---|---|---|---|
 | laptop | Intel i7-10750H @ 2.60 GHz | 6 cores / 12 threads | none used (JAX CPU backend) | 15 GB RAM; development only |
+| colab/kaggle | varies | varies | T4 16 GB (Colab, Kaggle), P100 16 GB (Kaggle) | free tier; session limits |
+| cluster | TBD | TBD | V100, A100 | access to be confirmed |
+| modal | varies | varies | T4, L4, A10G, A100, H100 | pay per second; cost metric |
 
 ---
 
@@ -184,6 +187,56 @@ are the realistic case.
 logical cores, and JAX's CPU backend may use several of them. The laptop
 timings above are therefore not single-core numbers.
 
+### 2026-11-30 · Poster direction decided; multi-GPU benchmark tooling
+
+**Target:** ACM Student Research Competition poster at PASC27. The PASC26
+deadline was 31 January, so expect about late January 2027 (to be confirmed
+once the call is out).
+
+**Novelty discussion.** None of the components is new on its own: NPA, ADMM
+for SDPs, VSDP-style certification (Jansson et al.), NPA symmetry reduction
+(Ioannou & Rosset), and GPU SDP solvers (cuADMM, cuLoRADS, cuHALLaR), which all
+target *one large* SDP. A quick literature search found no batched or GPU
+solver for *many independent* NPA SDPs. The nearest work is batched GPU
+gradient descent for *lower* bounds (arXiv 2610.01699), which pairs naturally
+with our certified *upper* bounds. A full literature review is still needed.
+
+**Chosen framing:** throughput-oriented SDP, plus mixed precision made safe by
+certification, plus a science result:
+1. Shared-structure batching; the key result is the crossover against MOSEK
+   (bounds/s, bounds/J, $/10⁶ bounds) by batch size and problem size.
+2. FP32 iterations with an FP64 certificate: every bound is valid however
+   rough the solve, so precision becomes a free speed knob. This should matter
+   most on GPUs with weak FP64 (T4, L4, A10G) versus V100/A100/H100.
+3. **Science demo: NPA hierarchy-tightness census.** For ~10⁶ random Bell
+   inequalities (3322, CGLMP₃), certified bounds at levels 1, 1+AB and 2 on
+   the same instances, the distribution of gaps between levels, and the
+   fraction violating the local bound. Chosen over boundary mapping, because
+   2D quantum-set slices with NPA already exist (Goh et al. 2018).
+
+Expected reviewer question: "these are embarrassingly parallel, so why not run
+MOSEK on many cores?" The answer must be efficiency on the same hardware, so
+MPI scaling is de-emphasised.
+
+**GPUs planned:** T4 (Colab/Kaggle), P100 (Kaggle), V100 and A100 (cluster,
+access to be confirmed), Modal (T4, L4, A10G, A100, H100).
+
+**Tooling added**
+- `bench/sweep.py`: problem × batch size × precision grid (`--preset quick|full`).
+  Records median solve time, certification time, certified bounds/s, GPU
+  energy per bound (NVML), peak device memory, iterations (median/p90/max)
+  and convergence; stops increasing the batch size after an out-of-memory error.
+- `bench/energy.py`: NVML energy counter (Volta and newer), falling back to
+  power sampling (P100).
+- The run log now records the GPU model, memory, driver and power limit, plus
+  the platform (`BATCHNPA_PLATFORM`). A git commit can be passed by
+  environment for runs without `.git`.
+- Launchers in `bench_remote/`: `modal_app.py` (uploads the repo without
+  `.venv`, `.git`, `docs` or `*.lic`, checked with Modal's own matcher, and
+  appends results to the local log), `gpu_benchmark.ipynb` (Colab/Kaggle) and
+  `slurm_single_gpu.sh`.
+- Tested on CPU only. No GPU run yet.
+
 ---
 
 ## Open issues
@@ -199,4 +252,8 @@ timings above are therefore not single-core numbers.
    instead.
 4. **λ_max error term.** It uses a LAPACK backward-error bound, not interval
    arithmetic. Consider Rump's Cholesky test if a fully verified bound is needed.
-5. **No GPU numbers yet.** Run on a free T4/P100 (Kaggle or Colab) next.
+5. **No GPU numbers yet.** First: `quick` preset on a Colab/Kaggle T4; then V100/A100 and Modal.
+6. **Census prerequisites:** local bound by enumerating deterministic
+   strategies (64 for 3322, 81 for CGLMP₃); running several levels on the
+   same instances; compaction for random batches (stragglers).
+7. **Literature review** to confirm that no batched NPA solver or census exists.
