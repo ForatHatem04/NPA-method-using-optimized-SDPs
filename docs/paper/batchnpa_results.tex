@@ -418,11 +418,38 @@ FP16 screening (coarse bounds) & 6522 & 0.010 & \\\bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{Projection crossover.} Time per batch iteration on the T4 at $B=4096$
-(before fixes; masking): \texttt{eigh} 0.50, 2.3 and 12.1\,ms for $n=5,16,25$;
-polynomial 0.23, 5.4 and 11.4\,ms. The T4 has no TF32 or FP32 tensor cores, and
-\texttt{eigh} cost grows steeply with $n$. A fixed-iteration stress test up to
-$n=137$ (levels $1{+}AB{+}AAB{+}ABB$ and 3) is \todo{running}.
+\paragraph{Projection crossover.} Table~\ref{tab:stress} isolates the cost per
+iteration: a fixed 200 iterations, $B=1024$, all instances active. In FP32 the
+polynomial projection beats \texttt{eigh} from $n\approx41$ upward ($1.2$--$1.7\times$),
+and in FP16 by $3$--$3.8\times$ for $n\ge41$. End to end the gain is larger
+($3.3\times$ at $n=41$), because the fallback also moves the slowest instances into
+a small, cheap batch. The T4 has no TF32 support, so TF32 equals FP32 here.
+
+\begin{table}[t]\centering\small
+\caption{T4, ms per batch iteration, $B=1024$, fixed 200 iterations. Roofline
+columns use analytic FLOP counts (XLA's cost analysis does not count cuBLAS or
+cuSOLVER calls on GPU). Source: run log, label \texttt{stress-t4-stress}.}
+\label{tab:stress}
+\begin{tabular}{rl rrr rr}\toprule
+$n$ & Case & \texttt{eigh} & poly FP32 & poly FP16 & \multicolumn{2}{c}{poly FP32 roofline}\\
+\cmidrule(lr){6-7}
+ & & & & & \% FP32 peak & \% bandwidth\\\midrule
+28 & I3322 L2 & 3.02 & 3.30 & 1.73 & 5.2 & 32\\
+41 & CGLMP$_3$ L2 & 12.99 & 7.97 & 3.88 & 6.8 & 28\\
+52 & I3322 $1{+}AB{+}AAB{+}ABB$ & 17.95 & 10.75 & 4.92 & 10.3 & 34\\
+88 & I3322 L3 & 46.12 & 36.38 & 12.28 & 14.7 & 29\\
+89 & CGLMP$_3$ $1{+}AB{+}AAB{+}ABB$ & 49.87 & 41.00 & 16.40 & 13.5 & 26\\
+137 & CGLMP$_3$ L3 & 161.6 & 122.6 & 45.17 & 16.4 & 21\\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Roofline.} Batched small \texttt{eigh} reaches only 1--2\,\% of FP32
+peak. The polynomial kernels reach 5--16\,\% of compute and 21--34\,\% of
+bandwidth: below both roofs, so they are limited by overhead. Each of the 31
+matrix products is a separate small library call whose result goes through
+device memory. Evaluating the whole composite polynomial in one fused kernel,
+with intermediates on chip, would cut memory traffic by roughly $45\times$ and
+make the kernel compute-bound (planned).
 
 \subsection{Census: first results}\label{sec:census}
 \paragraph{Gaussian full-probability inequalities, 3322.} In a 256-instance run,
