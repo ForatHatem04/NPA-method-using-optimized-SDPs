@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import time
 
@@ -13,6 +14,7 @@ import numpy as np
 
 from ..builder import Scenario, build_moment_structure, family_batch, objective_matrices
 from ..certify import certify_batch
+from .runlog import append_run
 from ..solvers import ADMMSettings
 
 
@@ -31,6 +33,9 @@ def main(argv=None):
     p.add_argument("--check-every", type=int, default=50)
     p.add_argument("--workers", type=int, default=None, help="certification threads")
     p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH",
+                   help="append this run to the run log (default docs/runs/runs.jsonl)")
+    p.add_argument("--label", default="", help="short free-text tag stored with the logged run")
     args = p.parse_args(argv)
 
     sc = Scenario(*map(int, args.scenario.split(",")))
@@ -82,6 +87,10 @@ def main(argv=None):
         "gap_max": float(gap.max()),
     }
     print(json.dumps(summary, indent=2))
+    if args.log is not None:
+        rid = append_run("run", {"args": vars(args), "admm": dataclasses.asdict(st)}, summary,
+                         label=args.label, path=args.log or None, argv=argv)
+        print(f"# logged run {rid}")
     return summary
 
 

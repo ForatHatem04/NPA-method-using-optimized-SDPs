@@ -13,6 +13,7 @@ certifies it, solves each instance with the reference solver, and reports:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 
 import numpy as np
@@ -20,6 +21,7 @@ import numpy as np
 from ..builder import (CGLMP3_SCENARIO, CHSH_SCENARIO, I3322_SCENARIO, build_moment_structure,
                        objective_matrices, random_batch)
 from ..certify import certify_batch
+from .runlog import append_run
 from ..solvers import ADMMSettings, reference
 
 CASES = [
@@ -82,6 +84,9 @@ def main(argv=None):
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--max-iter", type=int, default=20000)
     p.add_argument("--cases", default="all", help="comma list like chsh:1,i3322:2 or 'all'")
+    p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH",
+                   help="append this run to the run log (default docs/runs/runs.jsonl)")
+    p.add_argument("--label", default="", help="short free-text tag stored with the logged run")
     args = p.parse_args(argv)
 
     cases = CASES if args.cases == "all" else [
@@ -95,6 +100,11 @@ def main(argv=None):
         print(json.dumps(row), flush=True)
     bad = sum(r["violations"] for r in rows)
     print(f"# total violations: {bad}")
+    if args.log is not None:
+        rid = append_run("compare", {"args": vars(args), "admm": dataclasses.asdict(st)},
+                         {"total_violations": bad, "cases": rows},
+                         label=args.label, path=args.log or None, argv=argv)
+        print(f"# logged run {rid}")
     return rows
 
 
