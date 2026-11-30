@@ -41,7 +41,9 @@ def _git() -> dict:
             return ""
     return {"commit": run("rev-parse", "--short", "HEAD"),
             "branch": run("branch", "--show-current"),
-            "dirty": bool(run("status", "--porcelain", "--untracked-files=no"))}
+            # dirty = uncommitted changes to code (edits under docs/ or results/ don't count)
+            "dirty": any(not l[3:].startswith(("docs/", "results/"))
+                         for l in run("status", "--porcelain", "--untracked-files=no").splitlines())}
 
 
 def _cpu_model() -> str:

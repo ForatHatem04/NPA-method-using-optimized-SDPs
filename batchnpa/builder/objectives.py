@@ -158,6 +158,25 @@ def cglmp(d: int = 3) -> np.ndarray:
     return full_to_cg(CGLMP3_SCENARIO, c)
 
 
+_FULL_TO_CG_CACHE: dict = {}
+
+
+def full_to_cg_matrix(sc: Scenario) -> np.ndarray:
+    """(n_cg, oa*ob*ia*ib) matrix of the linear map full_to_cg (cached per scenario)."""
+    if sc not in _FULL_TO_CG_CACHE:
+        shape = (sc.outputs_a, sc.outputs_b, sc.inputs_a, sc.inputs_b)
+        m = int(np.prod(shape))
+        eye = np.eye(m)
+        _FULL_TO_CG_CACHE[sc] = np.stack([full_to_cg(sc, eye[j].reshape(shape)) for j in range(m)], 1)
+    return _FULL_TO_CG_CACHE[sc]
+
+
+def full_to_cg_batch(sc: Scenario, c: np.ndarray) -> np.ndarray:
+    """Vectorized full_to_cg for a (B, oa, ob, ia, ib) batch."""
+    c = np.asarray(c, dtype=np.float64)
+    return c.reshape(c.shape[0], -1) @ full_to_cg_matrix(sc).T
+
+
 def random_batch(sc: Scenario, size: int, seed_base: int = 0, start: int = 0) -> np.ndarray:
     """Random Bell expressions; instance i always uses seed ``seed_base + i``.
 
@@ -165,11 +184,9 @@ def random_batch(sc: Scenario, size: int, seed_base: int = 0, start: int = 0) ->
     batch content does not depend on how instances are split across ranks.
     """
     shape = (sc.outputs_a, sc.outputs_b, sc.inputs_a, sc.inputs_b)
-    out = np.empty((size, sc.n_cg))
-    for k in range(size):
-        rng = np.random.default_rng(seed_base + start + k)
-        out[k] = full_to_cg(sc, rng.standard_normal(shape))
-    return out
+    c = np.stack([np.random.default_rng(seed_base + start + k).standard_normal(shape)
+                  for k in range(size)]) if size else np.zeros((0,) + shape)
+    return full_to_cg_batch(sc, c)
 
 
 FAMILIES = {
@@ -239,12 +256,11 @@ def correlator_marginal_batch(sc: Scenario, size: int, lam: float, seed_base: in
         raise ValueError("correlator family needs binary outcomes")
     ma, mb = sc.inputs_a, sc.inputs_b
     s = np.array([1.0, -1.0])
-    out = np.empty((size, sc.n_cg))
+    cs = []
     for k in range(size):
         g = np.random.default_rng(seed_base + start + k)
         w, al, be = g.standard_normal((ma, mb)), g.standard_normal(ma), g.standard_normal(mb)
-        c = (w[None, None] * s[:, None, None, None] * s[None, :, None, None]
-             + lam * (al[None, None, :, None] * s[:, None, None, None] / mb
-                      + be[None, None, None, :] * s[None, :, None, None] / ma))
-        out[k] = full_to_cg(sc, c)
-    return out
+        cs.append(w[None, None] * s[:, None, None, None] * s[None, :, None, None]
+                  + lam * (al[None, None, :, None] * s[:, None, None, None] / mb
+                           + be[None, None, None, :] * s[None, :, None, None] / ma))
+    return full_to_cg_batch(sc, np.stack(cs) if cs else np.zeros((0, 2, 2, ma, mb)))

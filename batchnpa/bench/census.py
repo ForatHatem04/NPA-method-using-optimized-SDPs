@@ -28,12 +28,19 @@ Every stage uses compaction with --slots device slots.
 Results: per-instance arrays in results/census_<label>.npz (git-ignored), and a
 summary (fractions settled per stage, time per stage, gap statistics) in the
 run log.
+
+Overlap and robustness: each stage certifies finished instances on CPU threads
+while the device keeps solving (BatchedADMM.solve_certify); the next chunk of
+inequalities is generated in a background thread while the current one is
+solved; after every chunk a checkpoint is written, and --resume continues from
+it (e.g. after a Kaggle/Slurm time limit).
 """
 from __future__ import annotations
 
 import argparse
 import dataclasses
 import json
+import os
 import time
 from pathlib import Path
 
@@ -61,7 +68,6 @@ class StageRunner:
     def run(self, name, level, st, cg, workers=None, dtype=None):
         import jax.numpy as jnp
         from ..builder import objective_matrices
-        from ..certify import certify_batch
         from ..solvers.admm_jax import BatchedADMM
 
         ms = self.ms(level)
@@ -76,12 +82,10 @@ class StageRunner:
         if key not in self._solvers:
             self._solvers[key] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype),
                                              devices=self.devices)
-        res = self._solvers[key].solve(C, off)
-        t0 = time.perf_counter()
-        cert = certify_batch(ms, C[:B], off[:B], res.dual_matrix[:B], workers=workers)
-        cert_s = time.perf_counter() - t0
-        return {"bound": cert["bound"], "iters": res.iters[:B], "converged": res.converged[:B],
-                "solve_s": res.solve_time, "compile_s": res.compile_time, "certify_s": cert_s,
+        res, cert, timing = self._solvers[key].solve_certify(C, off, workers=workers)
+        return {"bound": cert["bound"][:B], "iters": res.iters[:B], "converged": res.converged[:B],
+                "solve_s": res.solve_time, "compile_s": res.compile_time,
+                "certify_s": timing["tail_s"],  # certification time NOT hidden behind the solve
                 "padded_to": P}
 
 
@@ -112,6 +116,8 @@ def main(argv=None):
                    help="split each batch over devices: 1, all, or a count (GPUs, or CPU devices)")
     p.add_argument("--cpu-devices", default=None,
                    help="expose the CPU as N JAX devices ('auto' = usable cores); use with --devices all")
+    p.add_argument("--resume", action="store_true",
+                   help="continue from the checkpoint of an interrupted run with the same settings")
     p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH")
     p.add_argument("--label", default="")
     args = p.parse_args(argv)
@@ -150,15 +156,54 @@ def main(argv=None):
     stats = {n: {"instances": 0, "settled": 0, "solve_s": 0.0, "certify_s": 0.0, "compile_s": 0.0,
                  "padded_instances": 0} for n in names}
 
-    print(f"# devices: {[f'{d} {d.device_kind}' for d in jax.devices()]}", flush=True)
-    t_start = time.perf_counter()
-    for start in range(0, N, args.chunk):
+    label = args.label or f"census-{args.scenario}-{N}"
+    path = Path(args.out) if args.out else Path("results") / f"census_{label}.npz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ckpt = path.with_name(path.stem + ".ckpt.npz")
+    # settings that must match to resume (results depend on all of them)
+    fingerprint = json.dumps({k: v for k, v in sorted(vars(args).items())
+                              if k not in ("resume", "log", "label", "workers", "devices",
+                                           "cpu_devices", "out")}, sort_keys=True)
+    first_start, wall_before = 0, 0.0
+    if args.resume and ckpt.exists():
+        z = np.load(ckpt, allow_pickle=False)
+        if str(z["fingerprint"]) != fingerprint:
+            raise SystemExit(f"checkpoint {ckpt} was written with different settings")
+        for k in out:
+            out[k] = z[k]
+        for nm in names:
+            iters[nm] = z[f"iters_{nm}"]
+        settled_at = z["settled_at"]
+        stats = json.loads(str(z["stats"]))
+        first_start, wall_before = int(z["next_start"]), float(z["wall_s"])
+        print(f"# resumed from {ckpt}: {first_start}/{N} done", flush=True)
+
+    def make_chunk(start):
         m = min(args.chunk, N - start)
-        sl = slice(start, start + m)
         cg = (correlator_marginal_batch(sc, m, args.lam, seed_base=args.seed, start=start)
               if args.family == "mixed" else random_batch(sc, m, seed_base=args.seed, start=start))
         vals = cg @ D.T
-        L, Lmin = vals.max(1), vals.min(1)
+        return cg, vals.max(1), vals.min(1)
+
+    def save_checkpoint(next_start, wall):
+        tmp = ckpt.with_name(ckpt.stem + ".tmp.npz")
+        np.savez(tmp, **out, settled_at=settled_at, **{f"iters_{nm}": v for nm, v in iters.items()},
+                 stats=json.dumps(stats), next_start=next_start, wall_s=wall, fingerprint=fingerprint)
+        tmp.replace(ckpt)  # atomic: a crash never leaves a half-written checkpoint
+
+    from concurrent.futures import ThreadPoolExecutor
+    gen = ThreadPoolExecutor(max_workers=1)   # prepares the next chunk during the current solve
+    starts = list(range(first_start, N, args.chunk))
+    pending = gen.submit(make_chunk, starts[0]) if starts else None
+
+    print(f"# devices: {[f'{d} {d.device_kind}' for d in jax.devices()]}", flush=True)
+    t_start = time.perf_counter() - wall_before
+    for ci, start in enumerate(starts):
+        cg, L, Lmin = pending.result()
+        if ci + 1 < len(starts):
+            pending = gen.submit(make_chunk, starts[ci + 1])
+        m = len(cg)
+        sl = slice(start, start + m)
         out["local"][sl], out["local_min"][sl] = L, Lmin
         delta = args.delta_rel * (L - Lmin)
         active = np.ones(m, bool)
@@ -181,8 +226,12 @@ def main(argv=None):
             for k in ("solve_s", "certify_s", "compile_s"):
                 s[k] += r[k]
         done = start + m
+        save_checkpoint(done, time.perf_counter() - t_start)
+        if os.environ.get("BATCHNPA_CENSUS_STOP_AFTER") == str(ci + 1):  # test hook
+            raise SystemExit(f"stopped after chunk {ci + 1} (test hook)")
         print(f"[{done:>8d}/{N}] undecided after all stages: {int((settled_at[:done] < 0).sum())}  "
               f"elapsed {time.perf_counter() - t_start:7.1f}s", flush=True)
+    gen.shutdown()
     wall = time.perf_counter() - t_start
 
     # ---------------- summary ----------------
@@ -217,12 +266,10 @@ def main(argv=None):
             }
     print(json.dumps(summary, indent=2))
 
-    label = args.label or f"census-{args.scenario}-{N}"
-    path = Path(args.out) if args.out else Path("results") / f"census_{label}.npz"
-    path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **out, settled_at=settled_at, stage_names=np.array(names),
                         **{f"iters_{n}": v for n, v in iters.items()},
                         seed=args.seed, scenario=args.scenario)
+    ckpt.unlink(missing_ok=True)
     print(f"# per-instance results: {path}")
     if args.log is not None:
         rid = append_run("census", {"args": vars(args), "screen": dataclasses.asdict(screen_st),

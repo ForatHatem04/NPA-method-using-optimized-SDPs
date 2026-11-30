@@ -57,3 +57,14 @@ def test_fallback_rescues_with_eigh(problem):
     bound = certify_batch(ms, C, off, res.dual_matrix)["bound"]
     assert np.all(bound >= ref.primal_value - 1e-6)
     assert np.all(bound - ref.primal_value < 1e-3)
+
+
+def test_solve_certify_pipelined_matches_sequential(problem):
+    ms, C, off = problem
+    for st in (ADMMSettings(tol=1e-6, slots=8, refill_frac=0.25),
+               ADMMSettings(tol=1e-6, slots=8, psd_projection="poly-single", fallback_after=100)):
+        solver = BatchedADMM(ms, st, dtype=jnp.float64)
+        res, cert, timing = solver.solve_certify(C, off, workers=3)
+        seq = certify_batch(ms, C, off, res.dual_matrix)["bound"]
+        assert timing["jobs"] >= 2 and not np.isnan(cert["bound"]).any()
+        assert np.allclose(cert["bound"], seq, rtol=0, atol=1e-12)

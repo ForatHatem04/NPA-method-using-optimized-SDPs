@@ -80,3 +80,47 @@ def gpu_info(index: int = 0) -> dict | None:
         }
     except Exception:
         return None
+
+
+class CPUEnergy:
+    """CPU package energy from Intel RAPL (/sys/class/powercap/intel-rapl:*).
+
+    Reading usually needs root since 2020 (a power side channel was found). Without
+    access, ``joules`` stays None and ``method`` says why. To allow it until reboot:
+        sudo chmod o+r /sys/class/powercap/intel-rapl:*/energy_uj
+    """
+
+    ROOT = "/sys/class/powercap"
+
+    def __init__(self):
+        import glob
+        import os
+        self.joules, self.method, self._zones = None, None, []
+        for z in sorted(glob.glob(os.path.join(self.ROOT, "intel-rapl:[0-9]"))):  # packages only
+            try:
+                e = int(open(os.path.join(z, "energy_uj")).read())
+                rng = int(open(os.path.join(z, "max_energy_range_uj")).read())
+                self._zones.append((z, rng))
+            except (OSError, ValueError):
+                self.method = "rapl-no-permission"
+                self._zones = []
+                return
+        self.method = "rapl" if self._zones else "rapl-unavailable"
+
+    def _read(self):
+        import os
+        return [int(open(os.path.join(z, "energy_uj")).read()) for z, _ in self._zones]
+
+    def __enter__(self):
+        if self._zones:
+            self._e0 = self._read()
+        return self
+
+    def __exit__(self, *exc):
+        if self._zones:
+            e1 = self._read()
+            tot = 0
+            for (z, rng), a, b in zip(self._zones, self._e0, e1):
+                tot += (b - a) if b >= a else (b + rng - a)  # counter wrap-around
+            self.joules = tot / 1e6
+        return False
