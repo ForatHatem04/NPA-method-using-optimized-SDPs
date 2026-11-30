@@ -101,7 +101,12 @@ class BatchedADMM:
                     w, Q = jnp.linalg.eigh(V)
                     return (Q * jnp.maximum(w, 0)[:, None, :]) @ jnp.swapaxes(Q, -1, -2)
                 return proj_psd
-            from .polyproj import make_proj_psd_poly_jax
+            from .polyproj import make_proj_psd_poly_fused, make_proj_psd_poly_jax
+            if kind.endswith("-fused"):  # one fused kernel per matrix if it fits on chip
+                base = kind[: -len("-fused")]
+                fused = make_proj_psd_poly_fused(base, n, poly_dtype)
+                return fused if fused is not None else make_proj_psd_poly_jax(
+                    base, poly_dtype, st.matmul_precision)
             return make_proj_psd_poly_jax(kind, poly_dtype, st.matmul_precision)
 
         def fro(M):

@@ -65,7 +65,8 @@ def solve(ms: MomentStructure, C: np.ndarray, offset: np.ndarray | None = None,
         project = proj_psd
     else:
         from .polyproj import proj_psd_poly_numpy
-        project = lambda V: proj_psd_poly_numpy(V, st.psd_projection, st.poly_dtype)
+        variant = st.psd_projection.replace("-fused", "")  # same maths as the fused GPU kernel
+        project = lambda V: proj_psd_poly_numpy(V, variant, st.poly_dtype)
     next_adapt, interval = st.check_every, float(st.check_every)
 
     t0 = time.perf_counter()

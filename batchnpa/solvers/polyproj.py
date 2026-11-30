@@ -122,3 +122,73 @@ def make_proj_psd_poly_jax(variant: str = "poly-single", compute_dtype=None, pre
         return 0.5 * (P + jnp.swapaxes(P, -1, -2)) * s
 
     return project
+
+
+def fused_pad(n: int) -> int:
+    """Padded size for the fused kernel: a power of two >= 16 (Triton dot tiles)."""
+    return max(16, 1 << (n - 1).bit_length())
+
+
+def make_proj_psd_poly_fused(variant: str, n: int, compute_dtype=None, interpret=None,
+                             max_pad: int = 64):
+    """Fused batched polynomial PSD projection (JAX Pallas; Triton on GPU).
+
+    One program per matrix evaluates the whole composite polynomial with every
+    intermediate on chip: one read of X and one write of the result, instead of
+    (3T+1) separate library GEMMs that each round-trip through device memory.
+    Matrices are zero-padded to a power of two >= 16; padding adds zero
+    eigenvalues, which the projection maps to zero, so the result is unchanged.
+    Products run in compute_dtype (e.g. float16 for tensor cores) with float32
+    accumulation.
+
+    Returns None when the padded size exceeds max_pad (intermediates no longer fit
+    on chip); callers then use make_proj_psd_poly_jax. interpret=None runs the
+    Pallas interpreter on non-GPU backends (for testing on CPU).
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    N = fused_pad(n)
+    if N > max_pad:
+        return None
+    coeffs, r, k_rescale = VARIANTS[variant]
+    cd = jnp.dtype(compute_dtype) if compute_dtype is not None else jnp.dtype(jnp.float32)
+    f32 = jnp.float32
+    if interpret is None:
+        interpret = jax.default_backend() != "gpu"
+    sq = pl.Squeezed() if hasattr(pl, "Squeezed") else None
+
+    def kernel(x_ref, o_ref):
+        X = x_ref[...].astype(f32)
+        Xc = X.astype(cd)
+        Y = Xc
+        for t, (a, b, c) in enumerate(coeffs):
+            Y2 = jnp.dot(Y, Y, preferred_element_type=f32)
+            Y2c = Y2.astype(cd)
+            Y4 = jnp.dot(Y2c, Y2c, preferred_element_type=f32)
+            M = (b * Y2 + c * Y4).astype(cd)
+            Yn = jnp.dot(Y, M, preferred_element_type=f32) + a * Y.astype(f32)
+            if t < k_rescale:
+                Yn = Yn * (1.0 / r)
+            Y = Yn.astype(cd)
+        P = 0.5 * (X + jnp.dot(Xc, Y, preferred_element_type=f32))
+        o_ref[...] = P.astype(o_ref.dtype)
+
+    def project(V):
+        out_dtype = V.dtype
+        B = V.shape[0]
+        V = 0.5 * (V + jnp.swapaxes(V, -1, -2))
+        s = jnp.sqrt(jnp.sum(V * V, axis=(-2, -1)))
+        s = jnp.where(s > 0, s, jnp.ones_like(s))[:, None, None]
+        X0 = (V / s).astype(f32)
+        if N > n:
+            X0 = jnp.pad(X0, ((0, 0), (0, N - n), (0, N - n)))
+        spec = pl.BlockSpec((sq, N, N), lambda b: (b, 0, 0))
+        P = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((B, N, N), f32), grid=(B,),
+                           in_specs=[spec], out_specs=spec, interpret=interpret,
+                           name=f"poly_psd_{variant.replace('-', '_')}_{N}")(X0)
+        P = P[:, :n, :n].astype(out_dtype)
+        return 0.5 * (P + jnp.swapaxes(P, -1, -2)) * s
+
+    return project

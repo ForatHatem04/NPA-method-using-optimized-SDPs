@@ -61,3 +61,30 @@ def test_jax_poly_matches_numpy():
     Pj = np.asarray(jax.jit(make_proj_psd_poly_jax("poly-single", None, "highest"))(jnp.asarray(V)))
     Pn = proj_psd_poly_numpy(V, "poly-single")
     assert np.allclose(Pj, Pn, atol=1e-5 * np.abs(V).max())
+
+
+@pytest.mark.parametrize("n", [7, 28, 41])
+def test_fused_kernel_matches_unfused(n):
+    """Pallas kernel (interpreter on CPU) == unfused polynomial projection; padding is exact."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from batchnpa.solvers.polyproj import make_proj_psd_poly_fused, make_proj_psd_poly_jax
+    V = np.random.default_rng(n).standard_normal((4, n, n)).astype(np.float32)
+    f = make_proj_psd_poly_fused("poly-single", n)
+    u = make_proj_psd_poly_jax("poly-single", None, "highest")
+    Pf, Pu = np.asarray(jax.jit(f)(jnp.asarray(V))), np.asarray(jax.jit(u)(jnp.asarray(V)))
+    assert np.allclose(Pf, Pu, atol=2e-5 * np.abs(V).max())
+    assert make_proj_psd_poly_fused("poly-single", 88) is None  # too big to keep on chip
+
+
+def test_admm_with_fused_projection():
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from batchnpa.builder import CHSH_SCENARIO
+    from batchnpa.solvers.admm_jax import BatchedADMM
+    ms = build_moment_structure(CHSH_SCENARIO, "1+AB")
+    C, off = objective_matrices(ms, random_batch(CHSH_SCENARIO, 6, seed_base=1))
+    a = BatchedADMM(ms, ADMMSettings(tol=1e-5, psd_projection="poly-single"), dtype=jnp.float32).solve(C, off)
+    b = BatchedADMM(ms, ADMMSettings(tol=1e-5, psd_projection="poly-single-fused"), dtype=jnp.float32).solve(C, off)
+    assert b.converged.all()
+    assert np.allclose(a.primal_value, b.primal_value, atol=1e-4)

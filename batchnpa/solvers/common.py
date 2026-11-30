@@ -36,7 +36,9 @@ class ADMMSettings:
     relax: float = 1.0          # over-relaxation alpha in (0, 2)
     scale_objective: bool = True  # solve with C / ||C||_F, undo for the dual
     # PSD projection: "eigh" (exact), or factorization-free composite polynomial
-    # filtering (Kang et al. 2025): "poly-single" (31 GEMMs) / "poly-half" (22 GEMMs).
+    # filtering (Kang et al. 2025): "poly-single" (31 GEMMs) / "poly-half" (22 GEMMs);
+    # "...-fused" evaluates the whole polynomial in one Pallas kernel per matrix
+    # (padded n <= 64; larger n silently uses the unfused path).
     psd_projection: str = "eigh"
     poly_dtype: str | None = None  # compute dtype for poly (e.g. "float16"); None = solver dtype
     matmul_precision: str | None = None  # JAX: "default" (TF32 on Ampere+), "high", "highest"

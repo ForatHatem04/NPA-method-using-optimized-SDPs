@@ -49,8 +49,8 @@ PRESETS = {
     # (n = 28, 41, 52, 88, 89, 137). Fixed iteration count, so convergence plays no part.
     "stress": dict(cases="i3322:2,cglmp3:2,i3322:1+AB+AAB+ABB,i3322:3,cglmp3:1+AB+AAB+ABB,cglmp3:3",
                    batches="64,256,1024", dtypes="float32", repeats=3,
-                   projections="eigh,poly-single,poly-single-tf32,screen16", modes="mask",
-                   fixed_iters=200),
+                   projections="eigh,poly-single,poly-single-tf32,screen16,poly-fused,screen16-fused",
+                   modes="mask", fixed_iters=200),
     # full grid for the paper/poster
     "full": dict(cases="chsh:1,chsh:2,i3322:1,i3322:1+AB,i3322:2,cglmp3:1,cglmp3:1+AB,cglmp3:2",
                  batches="16,64,256,1024,4096,16384", dtypes="float32,float64", repeats=5,
@@ -66,6 +66,9 @@ PROJECTIONS = {
                    warm_projection="poly-half", warm_poly_dtype="float16", warm_iters=100),
     # coarse certified bounds for screening: FP16 polynomial, fixed 300 iterations
     "screen16": dict(psd_projection="poly-half", poly_dtype="float16", max_iter=300),
+    # fused Pallas kernels (padded n <= 64; otherwise identical to the unfused path)
+    "poly-fused": dict(psd_projection="poly-single-fused", matmul_precision="highest"),
+    "screen16-fused": dict(psd_projection="poly-half-fused", poly_dtype="float16", max_iter=300),
 }
 SCENARIOS = {"chsh": (2, 2, 2, 2), "i3322": (3, 3, 2, 2), "cglmp3": (2, 2, 3, 3)}
 
