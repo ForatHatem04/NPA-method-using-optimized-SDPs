@@ -7,9 +7,17 @@ arithmetic intensity, compared with the GPU's nominal peaks:
 
     python -m batchnpa.bench.roofline docs/runs/runs.jsonl [--label modal-t4] [--csv out.csv]
 
-Caveats: XLA counts custom calls (cuSOLVER eigh) as ~0 FLOPs, so eigh rows use
-an analytic estimate (9 n^3 per eigendecomposition + 2 n^3 for the reconstruction)
-instead. Peaks are nominal datasheet values (dense, boost clock), not measured.
+FLOPs and bytes are ANALYTIC. XLA's cost analysis is unusable on GPU: matrix
+products and eigh become cuBLAS/cuSOLVER custom calls, which it does not count
+(on CPU it does; there it matched the analytic count within ~20 %). XLA's
+numbers are kept in the output as a cross-check only.
+
+Analytic model per slot and iteration:
+  eigh:        9 n^3 (eigendecomposition) + 2 n^3 (reconstruction) FLOPs
+  polynomial:  (3T + 1) GEMMs of 2 n^3 FLOPs (T = 10 single, 7 half);
+               bytes = (3T + 1) * 3 n^2 * element size (each GEMM reads 2, writes 1)
+  other steps: ~12 n^2 elements of traffic (averaging, updates, residuals)
+Peaks are nominal datasheet values (dense, boost clock), not measured.
 """
 from __future__ import annotations
 
@@ -60,15 +68,22 @@ def peak_for_row(row: dict, pk: dict) -> tuple[str, float | None]:
     return "fp32", pk["fp32"]
 
 
-def analytic_flops_per_iter(row: dict) -> float:
+def _poly_T(proj):
+    return 10 if proj in ("poly-single", "poly-single-tf32", "warm16") else 7
+
+
+def analytic_per_iter(row: dict) -> tuple[float, float | None]:
+    """(FLOPs, bytes) per batch iteration, all slots. Bytes only for the polynomial
+    projection (cuSOLVER eigh traffic is not modelled)."""
     n, P = row["n"], row.get("slots") or row["batch"]
     proj = row.get("projection")
-    if proj == "eigh" or proj is None:
-        per = 9 * n**3 + 2 * n**3
-    else:
-        T = 10 if proj in ("poly-single", "poly-single-tf32", "warm16") else 7
-        per = (3 * T + 1) * 2 * n**3
-    return float(per * P)
+    if proj in (None, "eigh"):
+        return float((9 + 2) * n**3 * P), None
+    T = _poly_T(proj)
+    elem = 2 if proj == "screen16" else (8 if row.get("dtype") == "float64" else 4)
+    flops = (3 * T + 1) * 2 * n**3
+    by = ((3 * T + 1) * 3 * n**2 * elem) + 12 * n**2 * 4
+    return float(flops * P), float(by * P)
 
 
 def analyse(row: dict) -> dict | None:
@@ -76,16 +91,15 @@ def analyse(row: dict) -> dict | None:
         return None
     pk = peaks_for(row.get("device", ""))
     it = row["chunks"] * (row.get("admm") or {}).get("check_every", 50)
-    xla_f = row.get("xla_flops_per_iter") or 0.0
-    flops = xla_f if (row.get("projection") != "eigh" and xla_f > 0) else analytic_flops_per_iter(row)
-    by = row.get("xla_bytes_per_iter") or 0.0
+    flops, by = analytic_per_iter(row)
     t = row["solve_s_median"] - (row.get("rescue_s") or 0.0)
     out = {"case": row["case"], "level": row["level"], "n": row["n"], "B": row["batch"],
            "mode": row.get("mode"), "projection": row.get("projection"), "dtype": row.get("dtype"),
            "device": row.get("device"), "iterations_executed": it,
            "gflops": flops * it / t / 1e9, "gbps": by * it / t / 1e9 if by else None,
            "intensity_flop_per_byte": flops / by if by else None,
-           "flops_source": "xla" if flops == xla_f else "analytic"}
+           "xla_flops_per_iter": row.get("xla_flops_per_iter"),
+           "xla_vs_analytic_flops": (row.get("xla_flops_per_iter") or 0) / flops}
     if pk:
         path, peak = peak_for_row(row, pk)
         out.update(peak_path=path, peak_tflops=peak, bw_gbps=pk["bw"],
@@ -126,7 +140,8 @@ def main(argv=None):
         print(f"{r['device'] or '?':14s} {r['case']:7s} {r['level']:5s} n={r['n']:2d} {r['dtype']:7s} "
               f"{r['projection']:16s} {r['mode'] or '':7s} B={r['B']:6d} {r['gflops']:9.1f} GFLOP/s "
               f"({'%.1f%%' % (100 * fp) if fp else '  n/a'} of {r.get('peak_path', '?')}) "
-              f"AI={r['intensity_flop_per_byte'] or float('nan'):.2f} {r.get('bound_by', '')}")
+              f"AI={r['intensity_flop_per_byte'] or float('nan'):.1f} {r.get('bound_by', '')} "
+              f"(XLA/analytic FLOPs {r['xla_vs_analytic_flops']:.2f})")
     return rows
 
 

@@ -551,6 +551,54 @@ Certified bounds/s (J/bound); compaction uses B/4 slots; FP32, tol 1e-5.
 - Per-iteration costs cannot be read off these rows cleanly (the rescue's eigh
   iterations are mixed in); the fixed-iteration `stress` sweep measures them.
 
+### 2026-11-30 · GPU stress test: per-iteration cost up to n = 137 (Modal T4, `stress-t4-stress`, 72 configs, commit `5ebb55f`)
+
+First run of the Volume-based Modal app: detached, saved after every
+configuration, fetched with `::fetch`. Fixed 200 iterations (tol 0, no
+fallback), mask mode, FP32 state. ms per batch iteration at B = 1024:
+
+| n (case) | eigh | poly FP32 | poly FP16 | FP32 / eigh | FP16 / eigh |
+|---|---|---|---|---|---|
+| 28 (I3322 L2) | 3.02 | 3.30 | 1.73 | 0.9× | 1.7× |
+| 41 (CGLMP₃ L2) | 12.99 | 7.97 | 3.88 | 1.6× | 3.3× |
+| 52 (I3322 1+AB+AAB+ABB) | 17.95 | 10.75 | 4.92 | 1.7× | 3.7× |
+| 88 (I3322 L3) | 46.12 | 36.38 | 12.28 | 1.3× | 3.8× |
+| 89 (CGLMP₃ 1+AB+AAB+ABB) | 49.87 | 41.00 | 16.40 | 1.2× | 3.0× |
+| 137 (CGLMP₃ L3) | 161.6 | 122.6 | 45.17 | 1.3× | 3.6× |
+
+TF32 equals FP32 (the T4 has no TF32). B = 64 and 256 show the same trend; at
+B = 64, n = 28, poly is 0.8× eigh.
+
+**The end-to-end gain is larger than the per-iteration gain.** At n = 41, the
+earlier sweep gave 3.3× end to end, but only 1.6× per iteration. The likely
+cause: the fallback moves the slowest instances into a *small* eigh batch
+(rescue P = power of two ≥ evicted count, e.g. 64 slots at 1.2 ms/iteration
+instead of 1024 slots at 13 ms). Under plain compaction, the tail of a run
+keeps the full-size kernel busy for a few remaining instances. → **Tail
+re-packing** (move the last instances into a smaller compiled slot count) is a
+general fix, for eigh too.
+
+**Roofline (analytic FLOPs/bytes).** XLA's cost analysis is unusable on GPU:
+GEMMs and eigh are cuBLAS/cuSOLVER custom calls it does not count (XLA/analytic
+= 0.01–0.10). `bench/roofline.py` now uses analytic counts. At B = 1024:
+
+| n | eigh | poly FP32: GFLOP/s, % peak, GB/s (% of 320) | poly FP16: GFLOP/s, % of TC peak |
+|---|---|---|---|
+| 28 | 82 GFLOP/s (1.0 %) | 422, 5.2 %, 102 (32 %) | 572 (0.9 %) |
+| 52 | 88 (1.1 %) | 830, 10.3 %, 108 (34 %) | 1289 (2.0 %) |
+| 137 | 179 (2.2 %) | 1331, 16.4 %, 66 (21 %) | 2565 (3.9 %) |
+
+- Batched small eigh reaches only 1–2 % of peak, which is why it loses.
+- The polynomial kernels sit **below both roofs** (≤ 16 % compute, 20–36 %
+  bandwidth): they are limited by overhead. Each of the 31 GEMMs is a separate
+  small cuBLAS call that writes its result to HBM and reads it back.
+- **Fusion opportunity:** evaluate the whole composite polynomial for one
+  matrix in a single kernel, with Y kept in shared memory/registers (n ≤ 64:
+  64² × 4 B = 16 KB). Traffic drops from (3T+1)·3n² to ≈2n² elements per
+  projection; arithmetic intensity rises ~45×, making the kernel compute-bound
+  and putting the tensor cores to work. Candidate: a JAX Pallas (Triton) kernel.
+  Also padding n to multiples of 16 for the tensor cores.
+
 ---
 
 ## Open issues
@@ -582,3 +630,8 @@ Certified bounds/s (J/bound); compaction uses B/4 slots; FP32, tol 1e-5.
     previous level (lower levels are leading principal submatrices).
 15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
 16. **Stagnation-based fallback** instead of a fixed fallback_after (see the T4 L2 rows).
+17. **Fused polynomial-projection kernel** (Pallas/Triton): one kernel per
+    matrix, intermediates on-chip; expected to lift the T4 numbers from ~20 %
+    of bandwidth toward the compute roof.
+18. **Tail re-packing** in compaction (smaller slot count for the last instances).
+19. **A100/H100 stress runs** (TF32 and FP16 tensor cores).
