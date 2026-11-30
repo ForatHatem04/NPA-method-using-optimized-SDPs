@@ -369,17 +369,87 @@ another job was running *(not in log)*:
 - **poly-single had 1 of 1000 instances run to max_iter (20000)**, while eigh's
   max was 7850. Not a perfect drop-in; fall back to eigh for stalled instances.
 
+### 2026-11-30 · First GPU run (Modal T4, pre-fix code) · run `9c570cc15d5d`
+
+Commit `caac9ef`, quick preset, masking only. The run was stopped after 62
+configurations (the remaining I3322 L2 cases were superseded by the fixes
+below). Results were parsed from the streamed output: that code logged only at
+the end, which is now fixed.
+
+**What worked**
+- Everything converges and certifies on the GPU; NVML energy per bound works.
+- Easy problems scale with batch size: CHSH L1 eigh goes from 841 to 4044
+  bounds/s (B = 64 → 4096); the polynomial projection reaches 4811 and TF32 5011.
+- **FP64 costs 6–12× on the T4** (I3322 1+AB B = 4096: 375 s vs 30 s FP32),
+  which supports mixed precision.
+
+**Problem 1: stragglers grow with batch size.** I3322 1+AB eigh: 324 → 124 →
+133 bounds/s for B = 256 → 1024 → 4096, while the maximum iterations rose from
+4100 to 13 150 (median 500). CGLMP₃ 1+AB: 123 → 44.
+
+**Problem 2: polynomial stalls at scale.** For B ≥ 1024, some instances hit
+20 000 iterations, making poly-single 3–4× slower than eigh.
+
+**Problem 3: certification is the bottleneck on easy problems.** CHSH B = 4096:
+certification 0.62 s vs solve 0.40 s.
+
+**Projection crossover** (time per iteration at B = 4096, i.e. solve time /
+maximum iterations):
+
+| n | eigh | poly-single FP32 | screen16 FP16 |
+|---|---|---|---|
+| 5 | 0.50 ms | 0.23 ms | — |
+| 16 | 2.3 ms | 5.4 ms | 1.8 ms |
+| 25 | 12.1 ms | 11.4 ms | — |
+
+The T4 (Turing) has no TF32 and no FP32 tensor cores, so poly-single-tf32
+equals poly-single. eigh cost rises steeply from n = 16 to 25. The crossover
+is expected at n ≳ 25; the A100/H100 tensor-core test and n = 41 are needed.
+
+### 2026-11-30 · Fixes: compaction, eigh fallback, batched certification · `8e1890a`
+
+- **Compaction** (`settings.slots`): a fixed number of slots; once
+  `refill_frac` of them are free, finished instances are harvested and queued
+  ones take their slots. Masking = slots ≥ batch. The rho schedule is now **per
+  instance** (`adapt_points`), so trajectories do not depend on when an
+  instance enters a slot. JAX iterations now equal the NumPy reference
+  exactly (test), and compaction gives the same per-instance iterations and
+  values as masking (test).
+- **eigh fallback** (`fallback_after`, default 3000, polynomial projections
+  only): unconverged instances are frozen and finished by an eigh solver
+  continuing from their state.
+- **Batched certification**: vectorized over the batch, bincount group sums,
+  threads. Matches the per-instance version to 1e-12. B = 4096:
+  n = 5 0.22 → 0.007 s (33×); n = 16 0.27 → 0.046 s (6×); n = 41 0.88 → 0.31 s
+  (3×, limited by eigvalsh itself).
+- **Sweep**: `mask`/`compact` modes, `gpu` preset with CGLMP₃ L2 (n = 41), and
+  **one log record per configuration**. The Modal app streams records back
+  (`remote_gen`), so a timeout keeps finished work.
+- **Modal pitfall:** stopping the local `modal run` left the remote app
+  running; it had to be stopped with `modal app stop`. Now documented in the app.
+
+**Laptop check** (6 CPU devices, I3322 1+AB, B = 256, compaction slots = 64)
+*(scratch log, not in main log)*:
+
+| Projection | mask | compact | Speed-up | Evicted to eigh |
+|---|---|---|---|---|
+| eigh | 8.03 s | 3.00 s | 2.7× | — |
+| poly-single | 3.55 s | 2.19 s | 1.6× | 7 / 256 (all converged) |
+
+**Census updates:** compaction in every stage; `--family mixed --lam`
+(correlators + λ × marginals; checked to reproduce the earlier experiment's
+instances); an FP64 polish stage (eigh, tol 1e-9) applied only to *borderline*
+undecided instances (bound − L ≤ 1 % of range), since clear violations cannot be
+settled by precision. Smoke test, λ = 0.5, n = 128: settled screen 1 %, L1 27 %,
+L1+AB 59 %, L2 5 %, polish 2 % (2 of 5 borderline were FP32 artifacts);
+candidate violations 7 %.
+
 ---
 
 ## Open issues
 
-1. **Stragglers (highest priority).** The median is about 500 iterations but a
-   few instances need about 8 000, and masking makes the whole batch (and each
-   device slice) wait for them. Fix: compaction (Phase 5), and fall back to eigh
-   for poly-single instances that stall.
-2. **Certification cost.** About 30% of the time on CHSH 1 (0.11 s per 1 000
-   instances) because certification runs one Python call per instance. Fix:
-   a batched `eigvalsh` over the whole batch.
+1. ~~Stragglers~~: compaction and eigh fallback done (`8e1890a`); GPU confirmation pending.
+2. ~~Certification cost~~: batched (`8e1890a`).
 3. **The `gap` metric in `bench.run`** is measured against the ADMM primal,
    which can overshoot slightly and give a negative gap. Report bound − MOSEK
    instead.
@@ -396,6 +466,5 @@ another job was running *(not in log)*:
    Measure how many instances are settled at each precision.
 9. **Tensor-core shapes:** n = 5–41 is not a multiple of 8/16. Test padding to
    16 or 32 on GPU.
-10. **Census FP64 polish stage** for instances undecided after FP32 (they
-    were all artifacts in the first census).
-11. **Census sampling family:** correlators plus λ × marginals, sweeping λ.
+10. ~~Census FP64 polish stage~~ and 11. ~~λ family~~: done (`8e1890a`); λ sweep running.
+12. **Projection crossover on tensor-core GPUs** (A100/H100, n = 41).
