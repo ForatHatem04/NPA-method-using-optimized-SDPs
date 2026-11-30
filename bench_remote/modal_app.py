@@ -5,6 +5,9 @@
     modal run bench_remote/modal_app.py --gpu A100 --preset full --label modal-a100
     modal run bench_remote/modal_app.py --gpu "T4,L4,A10G,A100,H100" --preset quick
 
+If you interrupt `modal run`, the remote app can keep running (and billing):
+check with `modal app list` and stop it with `modal app stop <app-id>`.
+
 Commit before running: the commit hash is passed to the container (which has
 no .git) and stored with every record. The repository is uploaded without
 .venv, .git, docs/ and license files (*.lic are never uploaded).
