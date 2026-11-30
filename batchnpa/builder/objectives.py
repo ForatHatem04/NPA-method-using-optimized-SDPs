@@ -223,3 +223,28 @@ def deterministic_points(sc: Scenario) -> np.ndarray:
 def local_bound(sc: Scenario, cg: np.ndarray) -> np.ndarray:
     """Exact local bound of each CG vector in a (B, n_cg) batch."""
     return (np.atleast_2d(cg) @ deterministic_points(sc).T).max(axis=1)
+
+
+def correlator_marginal_batch(sc: Scenario, size: int, lam: float, seed_base: int = 0,
+                              start: int = 0) -> np.ndarray:
+    """Random binary-outcome Bell expressions: correlators plus lam x marginals.
+
+        c[a,b,x,y] = w_xy s_a s_b + lam (alpha_x s_a / m_B + beta_y s_b / m_A),  s_a = (-1)^a,
+
+    with w, alpha, beta i.i.d. N(0,1), drawn in that order from seed base + i.
+    lam = 0 gives XOR games (NPA level 1 is exact by Tsirelson's theorem); larger
+    lam adds marginal terms.
+    """
+    if sc.outputs_a != 2 or sc.outputs_b != 2:
+        raise ValueError("correlator family needs binary outcomes")
+    ma, mb = sc.inputs_a, sc.inputs_b
+    s = np.array([1.0, -1.0])
+    out = np.empty((size, sc.n_cg))
+    for k in range(size):
+        g = np.random.default_rng(seed_base + start + k)
+        w, al, be = g.standard_normal((ma, mb)), g.standard_normal(ma), g.standard_normal(mb)
+        c = (w[None, None] * s[:, None, None, None] * s[None, :, None, None]
+             + lam * (al[None, None, :, None] * s[:, None, None, None] / mb
+                      + be[None, None, None, :] * s[None, :, None, None] / ma))
+        out[k] = full_to_cg(sc, c)
+    return out

@@ -9,6 +9,7 @@ Pipeline per chunk of random inequalities (instance i uses seed base + i):
   stage "L1"    : level 1,    FP32, to tolerance
   stage "L1+AB" : level 1+AB, FP32, to tolerance
   stage "L2"    : level 2,    FP32, to tolerance
+  stage "polish": last level, FP64 eigh, tight tolerance (still-undecided only)
 
 Each stage runs only on instances still *undecided*. An instance is settled
 when its certified upper bound b satisfies b <= L + delta, which certifies that
@@ -17,7 +18,12 @@ L_min the minimum over deterministic strategies, so delta is relative to the
 inequality's own local range. Higher NPA levels only lower the bound, so a
 settled instance needs no further stages. Instances still undecided after the
 last stage are candidate violations; for them we keep the certified bound at
-every level (hierarchy gaps).
+every level (hierarchy gaps). The FP64 polish stage settles instances whose
+quantum value equals the local bound but whose FP32 bound sat just above it.
+
+Families: "full" (Gaussian coefficients on the full probability table) or
+"mixed" (correlators + lam x marginals, binary outcomes; lam = 0 is XOR games).
+Every stage uses compaction with --slots device slots.
 
 Results: per-instance arrays in results/census_<label>.npz (git-ignored), and a
 summary (fractions settled per stage, time per stage, gap statistics) in the
@@ -52,7 +58,7 @@ class StageRunner:
             self._ms[level] = build_moment_structure(self.sc, level)
         return self._ms[level]
 
-    def run(self, name, level, st, cg, workers=None):
+    def run(self, name, level, st, cg, workers=None, dtype=None):
         import jax.numpy as jnp
         from ..builder import objective_matrices
         from ..certify import certify_batch
@@ -65,9 +71,10 @@ class StageRunner:
         if P > B:  # pad with copies of instance 0; discarded afterwards
             C = np.concatenate([C, np.repeat(C[:1], P - B, 0)])
             off = np.concatenate([off, np.repeat(off[:1], P - B)])
-        key = (name, level)
+        dtype = dtype or self.dtype
+        key = (name, level, dtype)
         if key not in self._solvers:
-            self._solvers[key] = BatchedADMM(ms, st, dtype=getattr(jnp, self.dtype),
+            self._solvers[key] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype),
                                              devices=self.devices)
         res = self._solvers[key].solve(C, off)
         t0 = time.perf_counter()
@@ -88,6 +95,13 @@ def main(argv=None):
     p.add_argument("--no-screen", action="store_true", help="skip the FP16 screening stage")
     p.add_argument("--screen-iters", type=int, default=300)
     p.add_argument("--projection", default="poly-single", choices=["eigh", "poly-single"])
+    p.add_argument("--family", default="full", choices=["full", "mixed"])
+    p.add_argument("--lam", type=float, default=0.5, help="marginal strength for --family mixed")
+    p.add_argument("--slots", type=int, default=1024, help="device slots per stage (compaction)")
+    p.add_argument("--no-polish", action="store_true", help="skip the final FP64 stage")
+    p.add_argument("--polish-tol", type=float, default=1e-9)
+    p.add_argument("--polish-margin", type=float, default=1e-2,
+                   help="polish only undecided instances with bound - L <= margin * local range")
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--max-iter", type=int, default=20000)
     p.add_argument("--delta-rel", type=float, default=1e-4,
@@ -106,18 +120,24 @@ def main(argv=None):
         from ..parallel.devices import configure_cpu_devices
         configure_cpu_devices(args.cpu_devices)
     import jax
-    from ..builder import Scenario, deterministic_points, random_batch
+    jax.config.update("jax_enable_x64", True)  # FP64 polish stage; FP32 stages stay FP32
+    from ..builder import Scenario, correlator_marginal_batch, deterministic_points, random_batch
     from ..solvers import ADMMSettings
     from .runlog import append_run
 
     sc = Scenario(*SCEN[args.scenario])
     levels = args.levels.split(",")
-    screen_st = ADMMSettings(tol=args.tol, max_iter=args.screen_iters,
+    screen_st = ADMMSettings(tol=args.tol, max_iter=args.screen_iters, slots=args.slots,
                              psd_projection="poly-half", poly_dtype="float16")
     refine_st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, psd_projection=args.projection,
+                             slots=args.slots,
                              matmul_precision="highest" if args.projection != "eigh" else None)
     stages = ([] if args.no_screen else [("screen", levels[0], screen_st)])
     stages += [(f"L{lvl}", lvl, refine_st) for lvl in levels]
+    polish_st = ADMMSettings(tol=args.polish_tol, max_iter=100000, slots=args.slots)
+    if not args.no_polish:
+        stages.append(("polish", levels[-1], polish_st))
+    stage_dtype = {"polish": "float64"}
     names = [s[0] for s in stages]
 
     from ..parallel.devices import batch_devices
@@ -135,7 +155,8 @@ def main(argv=None):
     for start in range(0, N, args.chunk):
         m = min(args.chunk, N - start)
         sl = slice(start, start + m)
-        cg = random_batch(sc, m, seed_base=args.seed, start=start)
+        cg = (correlator_marginal_batch(sc, m, args.lam, seed_base=args.seed, start=start)
+              if args.family == "mixed" else random_batch(sc, m, seed_base=args.seed, start=start))
         vals = cg @ D.T
         L, Lmin = vals.max(1), vals.min(1)
         out["local"][sl], out["local_min"][sl] = L, Lmin
@@ -143,9 +164,12 @@ def main(argv=None):
         active = np.ones(m, bool)
         for si, (name, level, st) in enumerate(stages):
             idx = np.flatnonzero(active)
+            if name == "polish" and idx.size:  # only borderline instances can be settled
+                prev = out[f"bound_{names[si - 1]}"][start + idx]
+                idx = idx[prev - L[idx] <= args.polish_margin * (L[idx] - Lmin[idx])]
             if idx.size == 0:
-                break
-            r = runner.run(name, level, st, cg[idx], workers=args.workers)
+                continue
+            r = runner.run(name, level, st, cg[idx], workers=args.workers, dtype=stage_dtype.get(name))
             out[f"bound_{name}"][start + idx] = r["bound"]
             iters[name][start + idx] = r["iters"]
             ok = r["bound"] <= L[idx] + delta[idx]
@@ -165,7 +189,7 @@ def main(argv=None):
     rng_ = out["local"] - out["local_min"]
     cand = settled_at < 0
     summary = {
-        "scenario": args.scenario, "n": N, "n_devices": len(runner.devices) if runner.devices else 1, "levels": levels, "stages": names,
+        "scenario": args.scenario, "family": args.family, "lam": args.lam if args.family == "mixed" else None, "n": N, "n_devices": len(runner.devices) if runner.devices else 1, "levels": levels, "stages": names,
         "delta_rel": args.delta_rel, "projection": args.projection, "tol": args.tol,
         "wall_s": wall,
         "compile_s_total": sum(s["compile_s"] for s in stats.values()),
@@ -174,9 +198,11 @@ def main(argv=None):
         "settled_fraction_by_stage": {n: float(np.mean(settled_at == i)) for i, n in enumerate(names)},
         "candidate_violation_fraction": float(cand.mean()),
     }
-    last = f"bound_{names[-1]}"
+    # best (lowest) certified bound of each instance over all stages it ran
+    best = np.fmin.reduce([out[f"bound_{nm}"] for nm in names])
+    out["bound_best"] = best
     if cand.any():
-        viol = (out[last][cand] - out["local"][cand]) / rng_[cand]
+        viol = (best[cand] - out["local"][cand]) / rng_[cand]
         summary["candidate_violation_rel"] = {q: float(np.percentile(viol, p))
                                               for q, p in [("p50", 50), ("p90", 90), ("max", 100)]}
     for a, b in zip(levels[:-1], levels[1:]):  # hierarchy gaps where both levels ran

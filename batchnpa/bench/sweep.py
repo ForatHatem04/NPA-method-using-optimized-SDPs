@@ -1,4 +1,8 @@
-"""Benchmark sweep: cases x batch sizes x precisions, one log record per config.
+"""Benchmark sweep: cases x batch sizes x precisions x projections x batch modes.
+
+One log record is appended *per configuration as soon as it finishes* (all
+records of one sweep share settings.sweep_id), so an interrupted run keeps
+everything completed so far.
 
     python -m batchnpa.bench.sweep --preset quick --log --label t4-colab
     python -m batchnpa.bench.sweep --cases i3322:1+AB,cglmp3:2 --batches 256,1024,4096 \\
@@ -9,6 +13,9 @@ times after an untimed compile, then certifies them once on the CPU. Reported:
 median solve time, certification time, certified bounds/s, GPU energy per bound
 (NVML), peak device memory, iterations, and convergence. A batch that runs out of
 memory is recorded as such and larger batches for that case are skipped.
+
+Batch modes: "mask" runs all B instances in B slots (finished ones frozen);
+"compact" runs them through B/compact_div slots, refilling freed slots.
 """
 from __future__ import annotations
 
@@ -16,6 +23,7 @@ import argparse
 import dataclasses
 import json
 import time
+import uuid
 
 import numpy as np
 
@@ -23,11 +31,17 @@ PRESETS = {
     # ~minutes on a T4: enough to see the batch-size curve and FP32 vs FP64.
     "quick": dict(cases="chsh:1,i3322:1+AB,cglmp3:1+AB,i3322:2",
                   batches="64,256,1024,4096", dtypes="float32,float64", repeats=3,
-                  projections="eigh,poly-single,poly-single-tf32,warm16,screen16"),
+                  projections="eigh,poly-single,poly-single-tf32,warm16,screen16",
+                  modes="mask,compact"),
+    # GPU study: batch modes, projection crossover up to n = 41, FP32 vs FP64.
+    "gpu": dict(cases="chsh:1,i3322:1+AB,cglmp3:1+AB,i3322:2,cglmp3:2",
+                batches="256,1024,4096,16384", dtypes="float32,float64", repeats=3,
+                projections="eigh,poly-single,poly-single-tf32,screen16", modes="mask,compact"),
     # full grid for the paper/poster
     "full": dict(cases="chsh:1,chsh:2,i3322:1,i3322:1+AB,i3322:2,cglmp3:1,cglmp3:1+AB,cglmp3:2",
                  batches="16,64,256,1024,4096,16384", dtypes="float32,float64", repeats=5,
-                 projections="eigh,poly-single,poly-single-tf32,warm16,screen16"),
+                 projections="eigh,poly-single,poly-single-tf32,warm16,screen16",
+                 modes="mask,compact"),
 }
 # PSD projection variants (FP32 solver state). Poly variants are skipped for float64.
 PROJECTIONS = {
@@ -50,7 +64,7 @@ def _peak_mem(dev):
         return None
 
 
-def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
+def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
     import jax
     import jax.numpy as jnp
     from ..builder import Scenario, build_moment_structure, objective_matrices, random_batch
@@ -66,8 +80,10 @@ def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
     ms = ms_cache[key]
     C, off = objective_matrices(ms, random_batch(sc, B, seed_base=args.seed))
     kw = {"max_iter": args.max_iter, **PROJECTIONS[proj]}
+    if mode == "compact":
+        kw["slots"] = max(1, B // args.compact_div)
     st = ADMMSettings(tol=args.tol, check_every=args.check_every, **kw)
-    skey = (name, level, dtype, proj)
+    skey = (name, level, dtype, proj, mode, B)
     if skey not in solver_cache:
         from ..parallel.devices import batch_devices
         solver_cache[skey] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype),
@@ -75,7 +91,6 @@ def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
     solver = solver_cache[skey]
 
     compile_s = solver.compile(B)
-    solver.solve(C[:B], off)  # warm-up (first transfer, autotuning)
     times, energy = [], []
     with GPUEnergy() as e_all:
         for _ in range(args.repeats):
@@ -83,6 +98,7 @@ def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
             times.append(res.solve_time)
     if e_all.joules is not None:
         energy = e_all.joules / args.repeats
+    compile_s += res.compile_time  # e.g. the eigh fallback solver, compiled on first use
     t0 = time.perf_counter()
     cert = certify_batch(ms, C, off, res.dual_matrix, workers=args.workers)
     cert_s = time.perf_counter() - t0
@@ -90,7 +106,9 @@ def run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache):
     solve_med = float(np.median(times))
     return {
         "case": name, "level": ms.level, "n": ms.n, "groups": ms.G, "batch": B, "dtype": dtype,
-        "projection": proj, "admm": dataclasses.asdict(st),
+        "projection": proj, "mode": mode, "slots": res.meta.get("slots"),
+        "refills": res.meta.get("refills"), "evicted": res.meta.get("evicted"),
+        "rescue_s": res.meta.get("rescue_s"), "admm": dataclasses.asdict(st),
         "device": str(jax.devices()[0].device_kind),
         "n_devices": solver.ndev,
         "compile_s": compile_s,
@@ -122,6 +140,8 @@ def main(argv=None):
     p.add_argument("--repeats", type=int, default=None)
     p.add_argument("--projections", default=None,
                    help=f"comma list from {sorted(PROJECTIONS)} (default from preset)")
+    p.add_argument("--modes", default=None, help="mask,compact (default from preset)")
+    p.add_argument("--compact-div", type=int, default=4, help="compact mode: slots = B / this")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--max-iter", type=int, default=20000)
@@ -135,7 +155,7 @@ def main(argv=None):
     p.add_argument("--label", default="")
     args = p.parse_args(argv)
     preset = PRESETS[args.preset or "quick"]
-    for k in ("cases", "batches", "dtypes", "repeats", "projections"):
+    for k in ("cases", "batches", "dtypes", "repeats", "projections", "modes"):
         if getattr(args, k) is None:
             setattr(args, k, preset[k])
 
@@ -154,32 +174,44 @@ def main(argv=None):
     print(f"# devices: {[f'{d} {d.device_kind}' for d in jax.devices()]}", flush=True)
     ms_cache, solver_cache, rows = {}, {}, []
     projections = args.projections.split(",")
-    combos = [(d, pj) for d in dtypes for pj in projections if d == "float32" or pj == "eigh"]
+    modes = args.modes.split(",")
+    combos = [(d, pj, md) for d in dtypes for pj in projections for md in modes
+              if d == "float32" or pj == "eigh"]
+    sweep_id = uuid.uuid4().hex[:12]
+
+    def log(row):
+        if args.log is not None:
+            st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, check_every=args.check_every)
+            append_run("sweep", {"sweep_id": sweep_id, "args": vars(args),
+                                 "admm": dataclasses.asdict(st)}, [row],
+                       label=args.label, path=args.log or None, argv=argv)
+
     for name, level in cases:
-        for dtype, proj in combos:
+        for dtype, proj, mode in combos:
             for B in batches:
                 try:
-                    row = run_config(name, level, B, dtype, proj, args, ms_cache, solver_cache)
+                    row = run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache)
                 except Exception as exc:  # typically out of device memory
                     msg = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
                     row = {"case": name, "level": level, "batch": B, "dtype": dtype,
-                           "projection": proj, "error": msg}
+                           "projection": proj, "mode": mode, "error": msg}
                     rows.append(row)
+                    log(row)
                     print(json.dumps(row), flush=True)
                     break  # larger batches will fail too
                 rows.append(row)
-                print(f"{name:7s} {row['level']:5s} n={row['n']:2d} {dtype:7s} {proj:16s} B={B:6d} "
+                log(row)
+                solver_cache.clear()  # free device memory between configurations
+                print(f"{name:7s} {row['level']:5s} n={row['n']:2d} {dtype:7s} {proj:16s} {mode:7s} B={B:6d} "
                       f"solve={row['solve_s_median']:8.3f}s cert={row['certify_s']:6.3f}s "
                       f"bounds/s={row['certified_bounds_per_s']:10.1f} "
                       f"J/bound={row['gpu_joules_per_bound'] if row['gpu_joules_per_bound'] is not None else float('nan'):.3g} "
-                      f"it={row['iters_median']:.0f}/{row['iters_max']} conv={row['converged_fraction']:.2f}",
+                      f"it={row['iters_median']:.0f}/{row['iters_max']} conv={row['converged_fraction']:.2f} "
+                      f"refills={row['refills']} evicted={row['evicted']}",
                       flush=True)
 
     if args.log is not None:
-        st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, check_every=args.check_every)
-        rid = append_run("sweep", {"args": vars(args), "admm": dataclasses.asdict(st)}, rows,
-                         label=args.label, path=args.log or None, argv=argv)
-        print(f"# logged run {rid}")
+        print(f"# logged {len(rows)} configuration(s), sweep_id {sweep_id}")
     return rows
 
 

@@ -1,0 +1,59 @@
+"""Compaction, per-instance rho schedule, and the eigh fallback (JAX backend)."""
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jax.config.update("jax_enable_x64", True)
+import jax.numpy as jnp  # noqa: E402
+
+from batchnpa.builder import (I3322_SCENARIO, build_moment_structure, objective_matrices,  # noqa: E402
+                              random_batch)
+from batchnpa.certify import certify_batch  # noqa: E402
+from batchnpa.solvers import ADMMSettings, admm_numpy  # noqa: E402
+from batchnpa.solvers.admm_jax import BatchedADMM, adapt_points  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def problem():
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    C, off = objective_matrices(ms, random_batch(I3322_SCENARIO, 24, seed_base=7))
+    return ms, C, off
+
+
+def test_adapt_points_double():
+    assert list(adapt_points(50, 2.0, 2000)) == [50, 150, 350, 750, 1550]
+
+
+def test_jax_iterations_match_numpy(problem):
+    ms, C, off = problem
+    st = ADMMSettings(tol=1e-6)
+    rn = admm_numpy.solve(ms, C, off, st)
+    rj = BatchedADMM(ms, st, dtype=jnp.float64).solve(C, off)
+    assert np.array_equal(rn.iters, rj.iters)
+    assert np.allclose(rn.primal_value, rj.primal_value, atol=1e-9)
+
+
+def test_compaction_matches_masking(problem):
+    ms, C, off = problem
+    mask = BatchedADMM(ms, ADMMSettings(tol=1e-6), dtype=jnp.float64).solve(C, off)
+    comp = BatchedADMM(ms, ADMMSettings(tol=1e-6, slots=8, refill_frac=0.25),
+                       dtype=jnp.float64).solve(C, off)
+    assert comp.meta["slots"] == 8 and comp.meta["refills"] > 0
+    assert np.array_equal(mask.iters, comp.iters)
+    assert np.allclose(mask.primal_value, comp.primal_value, atol=1e-9)
+    assert comp.converged.all()
+
+
+def test_fallback_rescues_with_eigh(problem):
+    ms, C, off = problem
+    # Tight reference: an approximate ADMM primal can overshoot the optimum by ~tol.
+    ref = BatchedADMM(ms, ADMMSettings(tol=1e-11, max_iter=100000), dtype=jnp.float64).solve(C, off)
+    # Force every unconverged poly instance to be evicted after 100 iterations.
+    st = ADMMSettings(tol=1e-6, psd_projection="poly-single", fallback_after=100, slots=8)
+    res = BatchedADMM(ms, st, dtype=jnp.float64).solve(C, off)
+    assert res.meta["evicted"] > 0
+    assert res.converged.all()
+    assert np.all(res.iters[res.iters > 100] > 100)
+    bound = certify_batch(ms, C, off, res.dual_matrix)["bound"]
+    assert np.all(bound >= ref.primal_value - 1e-6)
+    assert np.all(bound - ref.primal_value < 1e-3)

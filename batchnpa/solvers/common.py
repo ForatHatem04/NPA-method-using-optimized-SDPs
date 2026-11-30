@@ -45,6 +45,14 @@ class ADMMSettings:
     warm_projection: str | None = None
     warm_poly_dtype: str | None = None
     warm_iters: int = 0
+    # Compaction (JAX backend): run with this many device slots; every check_every
+    # iterations, finished instances leave and queued ones take their slots once at
+    # least refill_frac of the slots are free. None = whole batch at once (masking).
+    slots: int | None = None
+    refill_frac: float = 0.1
+    # Polynomial projections only: an instance not converged after this many
+    # iterations is finished by an eigh solver, starting from its current state.
+    fallback_after: int | None = 3000
 
 
 @dataclass

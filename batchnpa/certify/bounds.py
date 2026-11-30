@@ -84,23 +84,61 @@ def certify_instance(ms: MomentStructure, C: np.ndarray, offset: float,
                        eq_residual=eq_residual, correction=bound - dual_value)
 
 
+def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray) -> dict:
+    """Vectorized certify_instance over a chunk (identical bound formula)."""
+    B, n = C.shape[0], ms.n
+    G = ms.G
+    flat = ms.cls.ravel()
+    # Group sums for every instance in one linear-time bincount.
+    idx = (np.arange(B)[:, None] * G + flat[None, :]).ravel()
+    gsum = lambda A: np.bincount(idx, weights=A.ravel(), minlength=B * G).reshape(B, G)
+    cnt = ms.counts.astype(np.float64)
+    free = ~ms.fixed_mask
+
+    Cf = np.asarray(C, dtype=np.float64).reshape(B, n * n)
+    Y0 = np.asarray(Y0, dtype=np.float64)
+    Y0 = 0.5 * (Y0 + np.swapaxes(Y0, -1, -2))
+    Yf = Y0.reshape(B, n * n)
+    shift = np.where(free, gsum(Cf) / cnt - gsum(Yf) / cnt, 0.0)   # (B, G)
+    Yf = Yf + shift[:, flat]
+    D = Cf - Yf
+    r = gsum(D)
+    absD_total = np.abs(D).sum(axis=1)
+
+    dual_value = np.asarray(offset, dtype=np.float64) + r[:, ~free] @ ms.fixed_vals[~free]
+    eq_residual = np.abs(r[:, free]).sum(axis=1)
+    Y = Yf.reshape(B, n, n)
+    lam = np.linalg.eigvalsh(Y)[:, -1]
+    lam_ub = lam + EIG_SAFETY * n * EPS * np.sqrt((Yf * Yf).sum(axis=1))
+    trace_term = n * np.maximum(0.0, lam_ub)
+    sum_slack = (n * n) * EPS * absD_total
+    total = dual_value + eq_residual + trace_term + sum_slack
+    final_slack = 4 * EPS * (np.abs(dual_value) + eq_residual + trace_term + sum_slack
+                             + np.abs(offset))
+    bound = total + final_slack
+    return {"bound": bound, "dual_value": dual_value, "lam_max": lam,
+            "eq_residual": eq_residual, "correction": bound - dual_value}
+
+
 def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.ndarray,
-                  workers: int | None = None) -> dict:
-    """Certify every instance on a thread pool (NumPy/LAPACK release the GIL).
+                  workers: int | None = None, chunk: int = 1024) -> dict:
+    """Certify a batch: vectorized over instances, chunks spread over threads
+    (NumPy's batched eigvalsh releases the GIL).
 
     Returns a dict of (B,) arrays: bound, dual_value, lam_max, eq_residual, correction.
-    For best throughput set the BLAS thread count to 1 (OMP_NUM_THREADS=1).
     """
     B = C.shape[0]
-    workers = workers or min(B, os.cpu_count() or 1)
+    offset = np.asarray(offset, dtype=np.float64)
+    starts = list(range(0, B, chunk))
+    workers = workers or min(len(starts), os.cpu_count() or 1)
 
-    def one(b):
-        return certify_instance(ms, C[b], float(offset[b]), Y[b])
+    def one(i):
+        sl = slice(i, i + chunk)
+        return _certify_chunk(ms, C[sl], offset[sl], Y[sl])
 
-    if workers <= 1:
-        certs = [one(b) for b in range(B)]
+    if workers <= 1 or len(starts) == 1:
+        parts = [one(i) for i in starts]
     else:
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            certs = list(ex.map(one, range(B)))
-    return {k: np.array([getattr(c, k) for c in certs])
-            for k in ("bound", "dual_value", "lam_max", "eq_residual", "correction")}
+            parts = list(ex.map(one, starts))
+    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}

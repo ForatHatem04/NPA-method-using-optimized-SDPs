@@ -20,11 +20,13 @@ SCRIPT = textwrap.dedent("""
     assert len(jax.devices()) == 4
     ms = build_moment_structure(CHSH_SCENARIO, "1+AB")
     C, off = objective_matrices(ms, random_batch(CHSH_SCENARIO, 10, seed_base=3))  # 10: not a multiple of 4
-    for proj in ("eigh", "poly-single"):
-        st = ADMMSettings(tol=1e-5, psd_projection=proj)
+    for proj, slots in (("eigh", None), ("poly-single", None), ("eigh", 4)):
+        st = ADMMSettings(tol=1e-5, psd_projection=proj, slots=slots)
         one = BatchedADMM(ms, st, dtype=jnp.float32).solve(C, off)
         many = BatchedADMM(ms, st, dtype=jnp.float32, devices=batch_devices("all")).solve(C, off)
         assert many.meta["n_devices"] == 4 and len(many.iters) == 10
+        if slots:
+            assert many.meta["refills"] > 0
         assert np.array_equal(one.iters, many.iters), (one.iters, many.iters)
         assert np.allclose(one.primal_value, many.primal_value, atol=1e-5)
     print("OK")

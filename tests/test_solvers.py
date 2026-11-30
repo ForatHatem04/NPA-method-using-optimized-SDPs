@@ -89,3 +89,14 @@ def test_previously_stalling_instance_converges():
     assert res.converged.all() and res.iters[0] < 10000
     cert = certify_batch(ms, C, off, res.dual_matrix)
     assert abs(cert["bound"][0] - 5.645789167528861) < 1e-4   # Clarabel value
+
+
+def test_batched_certification_matches_per_instance():
+    from batchnpa.certify.bounds import certify_instance
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    C, off = objective_matrices(ms, random_batch(I3322_SCENARIO, 37, seed_base=2))
+    res = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-4, check_every=10))
+    Y = res.dual_matrix
+    batched = certify_batch(ms, C, off, Y, chunk=8, workers=3)
+    single = np.array([certify_instance(ms, C[b], off[b], Y[b]).bound for b in range(37)])
+    assert np.allclose(batched["bound"], single, rtol=0, atol=1e-12)
