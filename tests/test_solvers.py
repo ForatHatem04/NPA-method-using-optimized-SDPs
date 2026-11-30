@@ -62,8 +62,9 @@ def test_cglmp3_level_1AB():
 
 def test_i3322_level_1AB():
     _, cert = _solve_numpy((I3322_SCENARIO, "1+AB"), i3322())
-    # Quantum value ~0.25087; NPA 1+AB is slightly above it.
-    assert 0.2508 < cert["bound"][0] < 0.2515
+    # NPA level 1+AB value, cross-checked with Clarabel: 0.2514709.
+    # (Level 1: 0.375, level 2: 0.2509398, quantum limit ~0.25087.)
+    assert 0.2514709 - 1e-6 <= cert["bound"][0] <= 0.2514709 + 1e-5
 
 
 def test_certified_bound_safe_on_random_batch():
@@ -77,3 +78,14 @@ def test_certified_bound_safe_on_random_batch():
     assert np.all(b_loose >= tight.primal_value - 1e-5)
     assert np.all(b_tight >= tight.primal_value - 1e-5)
     assert np.all(b_tight - tight.primal_value < 1e-4)
+
+
+def test_previously_stalling_instance_converges():
+    """I3322 1+AB random instance (seed 44) stalled when rho was adapted every 50
+    iterations: rho oscillated and the residual grew from 2e-5 back to 9e-3."""
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    C, off = objective_matrices(ms, random_batch(I3322_SCENARIO, 1, seed_base=0, start=44))
+    res = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-6))
+    assert res.converged.all() and res.iters[0] < 10000
+    cert = certify_batch(ms, C, off, res.dual_matrix)
+    assert abs(cert["bound"][0] - 5.645789167528861) < 1e-4   # Clarabel value

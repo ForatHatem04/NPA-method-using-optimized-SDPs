@@ -27,3 +27,7 @@ build/
 dist/
 results/
 *.h5
+
+# Solver licenses — never commit
+mosek.lic
+*.lic

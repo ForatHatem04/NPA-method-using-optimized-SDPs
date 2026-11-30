@@ -22,13 +22,19 @@ import numpy as np
 
 @dataclass
 class ADMMSettings:
-    rho0: float = 1.0
+    rho0: float = 0.25          # tuned with scale_objective=True (see README)
     tol: float = 1e-6           # on relative primal and dual residuals
     max_iter: int = 20000
     check_every: int = 50       # iterations between host-side convergence checks
     adaptive_rho: bool = True   # per-instance residual balancing
     mu: float = 10.0
     tau: float = 2.0
+    # The interval between rho updates grows by this factor after each update
+    # check, so rho eventually freezes and ADMM's convergence guarantee applies.
+    # 1.0 = adapt at every check (can oscillate and stall).
+    adapt_growth: float = 2.0
+    relax: float = 1.0          # over-relaxation alpha in (0, 2)
+    scale_objective: bool = True  # solve with C / ||C||_F, undo for the dual
 
 
 @dataclass
@@ -42,11 +48,15 @@ class ADMMResult:
     r_rel: np.ndarray           # (B,) final relative primal residual
     s_rel: np.ndarray           # (B,) final relative dual residual
     primal_value: np.ndarray    # (B,) <C, X> + offset (approximate)
+    scale: np.ndarray | None = None  # (B,) objective scale; dual of the original is scale*rho*U
     solve_time: float = 0.0     # seconds, excluding compilation
     compile_time: float = 0.0   # seconds, reported separately
     meta: dict = field(default_factory=dict)
 
     @property
     def dual_matrix(self) -> np.ndarray:
-        """Y = rho * U in float64, the input to certification."""
-        return self.rho[:, None, None].astype(np.float64) * self.U.astype(np.float64)
+        """Y = scale * rho * U in float64, the input to certification."""
+        f = self.rho.astype(np.float64)
+        if self.scale is not None:
+            f = f * self.scale.astype(np.float64)
+        return f[:, None, None] * self.U.astype(np.float64)

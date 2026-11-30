@@ -14,7 +14,7 @@ Headline metric: certified bounds per second (and per joule) at a fixed accuracy
 |---|---|---|
 | 1 | Single-GPU JAX prototype, CHSH level 1 = 2√2 | **implemented** |
 | 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 | **implemented** (tests for known values included) |
-| 3 | FP64 certification; check against MOSEK | certification **implemented**; MOSEK comparison harness pending |
+| 3 | FP64 certification; check against MOSEK | **done**: 0 violations on 450 random instances (`python -m batchnpa.bench.compare`) |
 | 4 | C++/OpenMP CPU kernel + reference solvers | CVXPY reference (`solvers/reference.py`) only |
 | 5 | Masking vs compaction, pipelining | masking implemented |
 | 6 | MPI across GPUs/nodes, Slurm | not started |
@@ -70,8 +70,13 @@ Z ← Π_PSD(X + U)         one batched eigh, negative eigenvalues clipped
 U ← U + X − Z
 ```
 
-Every instance has its own ρ (residual balancing) and convergence flag.
-Converged instances are frozen (masking). `check_every` iterations run on the
+Every instance has its own ρ and convergence flag. Converged instances are
+frozen (masking). Each objective is scaled to ‖C‖_F = 1 (undone for the dual).
+ρ (initially 0.25) is rebalanced from the primal/dual residual ratio, but the
+interval between updates doubles each time, so ρ eventually stays fixed.
+Adapting at a fixed interval made ρ oscillate and stalled 10–13% of instances
+on I3322/CGLMP₃ 1+AB and level 2; with the doubling schedule all converge.
+Over-relaxation is available (`relax`) but was slower in our tests. `check_every` iterations run on the
 device between host checks. Compilation is ahead of time per batch size and is
 reported separately from solve time.
 
