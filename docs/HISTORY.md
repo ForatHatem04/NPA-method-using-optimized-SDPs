@@ -599,6 +599,56 @@ GEMMs and eigh are cuBLAS/cuSOLVER custom calls it does not count (XLA/analytic
   and putting the tensor cores to work. Candidate: a JAX Pallas (Triton) kernel.
   Also padding n to multiples of 16 for the tensor cores.
 
+### 2026-12-01 · Full T4 sweep on Kaggle (192 configs, notebook v3 `4ee1c92`) *(runs.jsonl not yet merged into `docs/runs/`)*
+
+Kaggle, 1 × Tesla T4 (2 available, `--devices 1`), JAX 0.12.1,
+2026-11-30 17:40 → 2026-12-01 03:16 UTC (≈9.5 h). Grid: 4 cases ×
+B ∈ {64, 256, 1024, 4096} × {FP32: eigh, poly-single, poly-single-tf32,
+warm16, screen16; FP64: eigh} × {mask, compact}. Tol 1e-5, max 20 000
+iterations. All 192 configs completed.
+
+Certified bounds/s at B = 4096:
+
+| case (n) | eigh f32 mask | eigh f32 compact | poly f32 compact | eigh f64 compact | screen16 compact |
+|---|---|---|---|---|---|
+| CHSH L1 (5) | 9 280 | 12 874 | 14 687 | 2 594 | 8 248 |
+| I3322 1+AB (16) | 125 | 432 | 409 | 38 | 5 518 |
+| CGLMP₃ 1+AB (25) | 46 | 155 | 194 | 13 | 1 593 |
+| I3322 L2 (28) | 16 | 51 | 78 | 5 | 1 504 |
+
+ms per iteration (compact, FP32), eigh vs poly: CHSH 0.22 vs 0.19;
+I3322 1+AB 0.67 vs 1.57; CGLMP₃ 1.61 vs 3.77; I3322 L2 3.25 vs 5.23.
+
+- **Compaction is the largest win:** 3–3.5× over masking on the hard cases
+  (I3322 1+AB 125 → 432). Masking wins only on CHSH (uniform convergence).
+- **FP64 is 5–11× slower** (T4 FP64 ≈ 1/32 of FP32, but the kernels are
+  memory-bound). No bound-quality gain at tol 1e-5, except below.
+- **TF32 = FP32** (Turing has no TF32); kept as a control for A100/H100.
+- **screen16:** 1.5k–5.5k bounds/s but 0 converged; certified excess 0.006
+  (CHSH) to 0.10 (I3322 L2). Too coarse for δ ≈ 1e-4.
+- **warm16:** no gain over poly-single on the T4.
+- **Memory-bound everywhere:** arithmetic intensity 0.2–0.6 FLOP/byte (T4
+  ridge ≈ 25).
+- **Peak memory ≤ 431 MB of 15 GB** → batches of 16k–64k fit.
+
+Confounds (must be fixed before any poly-vs-eigh claim):
+
+- **Not apples-to-apples.** Stall eviction + eigh rescue ran only in the
+  poly/warm16 runs (47–228 evicted at B = 4096); eigh runs had 0 evictions and
+  ran stragglers to 20 000 iterations. Poly is *slower per iteration* for
+  n ≥ 16; its end-to-end wins on CGLMP₃ and I3322 L2 come from eviction.
+  This also contradicts the Modal `modal-t4-fixes` row (poly 523 vs eigh 481
+  bounds/s on I3322 1+AB): here poly 409 < eigh 432.
+- **Poly bounds are looser.** Median certified excess, poly vs eigh: CHSH
+  1.1e-4 vs 7.8e-6 (≈14×); I3322 1+AB 3.3e-4 vs 1.8e-4; CGLMP₃ 3.4e-4 vs
+  2.1e-4; I3322 L2 5.8e-4 vs 3.9e-4.
+- **FP32 floor at tol 1e-5 on I3322 L2:** eigh f32 leaves 0.2–0.3 %
+  unconverged at 20 000 iterations; f64 converges 100 %.
+
+Next: give eigh the same stall-eviction/tail path (or disable it for both),
+compare at equal certified excess rather than equal tol, and rerun at
+B = 16k–64k.
+
 ---
 
 ## Open issues

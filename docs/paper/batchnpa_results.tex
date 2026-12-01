@@ -451,6 +451,45 @@ device memory. Evaluating the whole composite polynomial in one fused kernel,
 with intermediates on chip, would cut memory traffic by roughly $45\times$ and
 make the kernel compute-bound (planned).
 
+\paragraph{Full T4 sweep (Kaggle).} A 192-configuration sweep on one Kaggle T4
+(4 cases, $B\in\{64,256,1024,4096\}$, six projection/precision variants, masking
+and compaction, tol $10^{-5}$, at most 20\,000 iterations) confirms that
+compaction is the largest single gain: $3$--$3.5\times$ over masking on the hard
+cases (Table~\ref{tab:kaggle}); masking wins only on CHSH, where all instances
+converge together. FP64 is $5$--$11\times$ slower than FP32. All kernels are
+memory-bound (0.2--0.6 FLOP/byte against a ridge of about 25), and peak memory
+stays below 431\,MB, so batches of $16$k--$64$k fit. The FP16 screen reaches
+1.5k--5.5k bounds/s, but its certified excess (0.006 to 0.10) is far above the
+census tolerance $\delta\approx10^{-4}$; the FP16 warm start gave no gain.
+
+\begin{table}[t]\centering\small
+\caption{T4 (Kaggle), certified bounds/s at $B=4096$, tol $10^{-5}$. Source:
+Kaggle run log (192 configs, notebook commit \texttt{4ee1c92}), not yet merged
+into \texttt{docs/runs/}. The polynomial column is not directly comparable to
+\texttt{eigh}: see text.}
+\label{tab:kaggle}
+\begin{tabular}{lrrrrr}\toprule
+Case ($n$) & \texttt{eigh} mask & \texttt{eigh} compact & poly compact & \texttt{eigh} FP64 compact & FP16 screen\\\midrule
+CHSH L1 (5) & 9280 & 12874 & 14687 & 2594 & 8248\\
+I3322 $1{+}AB$ (16) & 125 & 432 & 409 & 38 & 5518\\
+CGLMP$_3$ $1{+}AB$ (25) & 46 & 155 & 194 & 13 & 1593\\
+I3322 L2 (28) & 16 & 51 & 78 & 5 & 1504\\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Caveats on polynomial vs.\ \texttt{eigh}.} This sweep does not yet
+support a claim that the polynomial projection is faster. (i)~Stall eviction
+with \texttt{eigh} rescue ran only in the polynomial runs (47--228 instances
+evicted at $B=4096$); the \texttt{eigh} runs ran their stragglers to 20\,000
+iterations. Per iteration the polynomial is \emph{slower} for $n\ge16$
+(e.g.\ 1.57 vs.\ 0.67\,ms on I3322 $1{+}AB$; 5.23 vs.\ 3.25\,ms on I3322 L2), so
+its end-to-end wins come from eviction. (ii)~Its bounds are looser: median
+certified excess \sci{1.1}{-4} vs.\ \sci{7.8}{-6} on CHSH and
+\sci{5.8}{-4} vs.\ \sci{3.9}{-4} on I3322 L2. (iii)~At tol $10^{-5}$, FP32
+\texttt{eigh} leaves 0.2--0.3\,\% of I3322 L2 instances unconverged, while FP64
+converges all of them. A fair comparison applies the same eviction path to
+both projections and compares at equal certified excess.
+
 \subsection{Census: first results}\label{sec:census}
 \paragraph{Gaussian full-probability inequalities, 3322.} In a 256-instance run,
 the stages settled 2\,\% (FP16 screen), 30\,\% (L1), 64\,\% (L1{+}AB) and 3\,\% (L2),
@@ -532,9 +571,9 @@ instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 \section{Next steps}
 %======================================================================
 \begin{enumerate}
-\item GPU sweep (\texttt{bench.sweep --preset quick}) on T4 (in progress on
-  Kaggle and Modal), then V100, A100 and H100: throughput, J/bound, FP32 vs.\
-  FP64, \texttt{eigh} vs.\ polynomial vs.\ TF32 vs.\ FP16 warm start.
+\item Re-run the T4 sweep with the same stall eviction for \texttt{eigh} and
+  the polynomial, compared at equal certified excess, and at $B=16$k--$64$k;
+  then V100, A100 and H100 (TF32 and FP16 tensor cores).
 \item Compaction of finished instances, and an \texttt{eigh} fallback for
   instances that stall with the polynomial filter.
 \item Census: a final FP64 stage, the $\lambda$ family, and a full $\lambda$
