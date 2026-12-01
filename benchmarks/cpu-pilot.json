@@ -1,0 +1,70 @@
+{
+  "family": "CHSH plus seeded 2x2 binary correlators",
+  "level": "1",
+  "backend": "cpu",
+  "device": "cpu",
+  "system": "Darwin",
+  "architecture": "arm64",
+  "python": "3.12.16",
+  "jax": "0.12.1",
+  "jaxlib": "0.12.1",
+  "numpy": "2.5.5",
+  "batch_size": 64,
+  "seed": 42,
+  "dtype": "float32",
+  "admm_tolerance": 1e-05,
+  "iteration_limit": 2000,
+  "absolute_target_gap": 0.0001,
+  "compile_s": 0.11821274999965681,
+  "warmup_runs": 1,
+  "repeats": [
+    {
+      "solve_and_transfer_s": 0.025910541000484955,
+      "certification_and_gap_check_s": 0.007955834000313189,
+      "total_s": 0.03386637500079814,
+      "within_target": 64,
+      "within_target_per_s": 1889.7800546557369
+    },
+    {
+      "solve_and_transfer_s": 0.02574804199684877,
+      "certification_and_gap_check_s": 0.007682750001549721,
+      "total_s": 0.03343079199839849,
+      "within_target": 64,
+      "within_target_per_s": 1914.4027459195681
+    },
+    {
+      "solve_and_transfer_s": 0.025734249997185543,
+      "certification_and_gap_check_s": 0.007674917003896553,
+      "total_s": 0.033409167001082096,
+      "within_target": 64,
+      "within_target_per_s": 1915.6418954692012
+    },
+    {
+      "solve_and_transfer_s": 0.025629791998653673,
+      "certification_and_gap_check_s": 0.008096625002508517,
+      "total_s": 0.03372641700116219,
+      "within_target": 64,
+      "within_target_per_s": 1897.6222703346934
+    },
+    {
+      "solve_and_transfer_s": 0.02571695799997542,
+      "certification_and_gap_check_s": 0.007787041999108624,
+      "total_s": 0.033503999999084044,
+      "within_target": 64,
+      "within_target_per_s": 1910.219675314878
+    }
+  ],
+  "chsh": {
+    "estimate": 2.828434705734253,
+    "lower": 2.828427124746179,
+    "upper": 2.8284366130828857,
+    "iterations": 37
+  },
+  "admm_converged": 64,
+  "max_certified_gap": 4.2715180632452165e-05,
+  "median_within_target_per_s": 1910.219675314878,
+  "range_within_target_per_s": [
+    1889.7800546557369,
+    1915.6418954692012
+  ]
+}
