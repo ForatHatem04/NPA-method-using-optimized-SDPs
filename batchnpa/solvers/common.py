@@ -60,6 +60,12 @@ class ADMMSettings:
     stall_window: int = 1000
     stall_factor: float = 0.5
     stall_min_iters: int = 1000
+    # Tail re-packing (JAX): once the queue is empty and at most repack_frac of the
+    # slots are still active, the remaining instances continue (with their state) in a
+    # smaller batch (next power of two >= their count, at least repack_min_slots).
+    repack: bool = True
+    repack_frac: float = 0.25
+    repack_min_slots: int = 64
 
 
 @dataclass

@@ -117,8 +117,11 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
     kw = {"max_iter": args.max_iter, **PROJECTIONS[proj]}
     if args.fixed_iters:  # per-iteration timing: never converge, no fallback, same count for all
         kw.update(max_iter=args.fixed_iters, fallback_after=None)
-    if mode == "compact":
+    if mode.startswith("compact"):
         kw["slots"] = max(1, B // args.compact_div)
+    # "mask" = pure masking; "compact" = compaction + tail re-packing; "compact-norepack"
+    # isolates the re-packing effect
+    kw["repack"] = mode == "compact"
     st = ADMMSettings(tol=0.0 if args.fixed_iters else tol_for(args, dtype),
                       check_every=args.check_every, **kw)
     skey = (name, level, dtype, proj, mode, B)
@@ -200,7 +203,7 @@ def main(argv=None, on_row=None):
     p.add_argument("--repeats", type=int, default=None)
     p.add_argument("--projections", default=None,
                    help=f"comma list from {sorted(PROJECTIONS)} (default from preset)")
-    p.add_argument("--modes", default=None, help="mask,compact (default from preset)")
+    p.add_argument("--modes", default=None, help="mask,compact,compact-norepack (default from preset)")
     p.add_argument("--compact-div", type=int, default=4, help="compact mode: slots = B / this")
     p.add_argument("--out", default=None, help="append each finished configuration to this JSONL file")
     p.add_argument("--resume", action="store_true", help="skip configurations already in --out")

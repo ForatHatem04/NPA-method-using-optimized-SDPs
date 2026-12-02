@@ -84,3 +84,18 @@ def test_stall_detection_evicts_only_stalled(problem):
     ok = BatchedADMM(ms, ADMMSettings(tol=1e-5, psd_projection="poly-single", slots=8),
                      dtype=jnp.float64).solve(C, off)
     assert ok.meta["evicted"] <= 2 and ok.converged.all()
+
+
+def test_tail_repacking_matches_masking(problem):
+    ms, C, off = problem
+    mask = BatchedADMM(ms, ADMMSettings(tol=1e-6, repack=False), dtype=jnp.float64).solve(C, off)
+    st = ADMMSettings(tol=1e-6, slots=16, refill_frac=0.25, repack_frac=0.5, repack_min_slots=2)
+    solver = BatchedADMM(ms, st, dtype=jnp.float64)
+    solver.warmup(len(C))
+    rp, cert, _ = solver.solve_certify(C, off, workers=2)
+    assert rp.meta["repacks"] > 0
+    assert rp.compile_time == 0.0              # tail sizes were precompiled by warmup
+    assert np.array_equal(mask.iters, rp.iters)
+    assert np.allclose(mask.primal_value, rp.primal_value, atol=1e-9)
+    seq = certify_batch(ms, C, off, rp.dual_matrix)["bound"]
+    assert np.allclose(cert["bound"], seq, rtol=0, atol=1e-12)

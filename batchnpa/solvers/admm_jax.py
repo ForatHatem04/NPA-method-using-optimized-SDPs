@@ -77,6 +77,7 @@ class BatchedADMM:
         self._rescue: BatchedADMM | None = None
         self._pow2_slots = False
         self.fused_active = None  # for "-fused" projections: True if the Pallas kernel is used
+        self._extra_compile_s = 0.0
         self.uses_fallback = st.psd_projection != "eigh" and st.fallback_after is not None
         self.limit = min(st.max_iter, st.fallback_after) if self.uses_fallback else st.max_iter
 
@@ -168,7 +169,7 @@ class BatchedADMM:
                      jnp.where(new, itersi, iters), jnp.where(new, inf, r), jnp.where(new, inf, s)),
                     jnp.where(m3, Cnew, C))
 
-        want_z = self.uses_fallback
+        want_z = self.uses_fallback or st.repack
 
         def gather(state, idx):
             """Copy only the selected slots (idx: fixed-size, padded) for the host."""
@@ -203,6 +204,24 @@ class BatchedADMM:
             P = 1 << max(0, (P - 1).bit_length())
         return -(-P // self.ndev) * self.ndev
 
+    def _tail_size(self, n_active: int) -> int:
+        P = 1 << max(0, (n_active - 1).bit_length())
+        P = max(P, self.settings.repack_min_slots)
+        return -(-P // self.ndev) * self.ndev
+
+    def _tail_sizes(self, P: int):
+        """Slot counts tail re-packing can move to from P (powers of two, >= the minimum)."""
+        st = self.settings
+        if not st.repack:
+            return []
+        out, Pt = [], self._tail_size(max(1, int(st.repack_frac * P)))
+        while Pt < P and Pt not in out:
+            out.append(Pt)
+            if Pt <= st.repack_min_slots:
+                break
+            Pt = self._tail_size(max(1, int(st.repack_frac * Pt)))
+        return out
+
     @staticmethod
     def _buckets(P: int):
         """Gather sizes: powers of two below P, and P itself."""
@@ -235,6 +254,8 @@ class BatchedADMM:
         for b, g in K["gather"].items():
             jax.block_until_ready(g(state, self._put_replicated(np.zeros(b, np.int32))))
         jax.block_until_ready(state)
+        for Pt in self._tail_sizes(P):  # smaller slot counts used by tail re-packing
+            self._compile_P(Pt)
         if self.uses_fallback:  # warm the eigh rescue solver for the likely small batch sizes
             rescue = self._rescue_solver()
             b = 1
@@ -260,7 +281,9 @@ class BatchedADMM:
 
     def compile(self, B: int) -> float:
         """Ahead-of-time compile the kernels for a batch of B; returns compile seconds."""
-        P = self.padded_size(B)
+        return self._compile_P(self.padded_size(B))
+
+    def _compile_P(self, P: int) -> float:
         if P in self._compiled:
             return 0.0
         t0 = time.perf_counter()
@@ -287,7 +310,8 @@ class BatchedADMM:
         return time.perf_counter() - t0
 
     # ------------------------------------------------------------------
-    def _run(self, Cs: np.ndarray, init: dict | None = None, on_harvest=None) -> dict:
+    def _run(self, Cs: np.ndarray, init: dict | None = None, on_harvest=None,
+             P: int | None = None) -> dict:
         """Solve scaled objectives Cs (N, n, n) with compaction; return per-instance arrays.
 
         One chunk is always in flight: chunk k+1 is dispatched before the host reads
@@ -298,9 +322,10 @@ class BatchedADMM:
         """
         st, n, dt = self.settings, self.ms.n, self.dtype
         N = Cs.shape[0]
-        P = self.padded_size(N)
+        P = P or self.padded_size(N)
+        self._extra_compile_s += self._compile_P(P)  # no-op if precompiled (warmup)
         K = self._compiled[P]
-        want_z = self.uses_fallback
+        want_z = self.uses_fallback or st.repack
         out = {"X": np.empty((N, n, n), dt), "Z": np.empty((N, n, n), dt) if want_z else None,
                "U": np.empty((N, n, n), dt), "rho": np.empty(N, dt), "iters": np.empty(N, np.int64),
                "r": np.empty(N, dt), "s": np.empty(N, dt)}
@@ -308,10 +333,12 @@ class BatchedADMM:
         buckets = sorted(K["gather"])
         # stall detection (polynomial projections with fallback): per slot, the reference
         # residual and the iteration count at which it was last halved
-        stall = self.uses_fallback and init is None
+        stall = self.uses_fallback
         ref = np.full(P, np.inf)
         ref_it = np.zeros(P, np.int64)
         out["evicted"] = np.zeros(N, bool)
+        out["pending"] = np.zeros(0, int)   # instances moved to a smaller batch (tail re-packing)
+        repack_at = int(st.repack_frac * P) if (st.repack and P > st.repack_min_slots) else -1
 
         def inits(ids):
             k = len(ids)
@@ -386,6 +413,23 @@ class BatchedADMM:
                 harvest(nxt, fin)            # frozen slots are identical in chunk k+1
                 state = nxt
                 break
+            active = occ & ~done
+            if queue == 0 and 0 < active.sum() <= repack_at and self._tail_size(int(active.sum())) < P:
+                # tail re-packing: finish the last few instances in a smaller batch
+                harvest(nxt, fin)
+                pend_slots = np.flatnonzero(active)
+                b = next(x for x in buckets if x >= pend_slots.size)
+                idx = np.zeros(b, np.int32)
+                idx[: pend_slots.size] = pend_slots
+                g = [np.asarray(a)[: pend_slots.size]
+                     for a in K["gather"][b](nxt, self._put_replicated(idx))]
+                ids = slot[pend_slots]
+                for key, a in zip(("X", "Z", "U", "rho", "iters", "r", "s"), g):
+                    if out[key] is not None:
+                        out[key][ids] = a
+                out["pending"] = ids
+                state = nxt
+                break
             if queue > 0 and (fin.sum() >= min_free or not (occ & ~done).any()):
                 harvest(nxt, fin)
                 free = np.flatnonzero(fin)
@@ -410,6 +454,30 @@ class BatchedADMM:
         del prev
         jax.block_until_ready(state)
         out["refills"], out["chunks"], out["slots"] = refills, chunks, P
+        return out
+
+    def _run_repacking(self, Cs, init, on_harvest):
+        """_run, then keep finishing re-packed tail instances in smaller batches."""
+        out = self._run(Cs, init, on_harvest)
+        out["repacks"] = 0
+        pend = out["pending"]
+        keys = ("X", "Z", "U", "rho", "iters", "r", "s")
+        while pend.size:
+            sub_init = {k: out[k][pend] for k in ("X", "Z", "U", "rho", "iters")}
+
+            def hook(ids, o, pend=pend):
+                g = pend[ids]
+                for k in keys:
+                    if out[k] is not None and o[k] is not None:
+                        out[k][g] = o[k][ids]
+                out["evicted"][g] = o["evicted"][ids]
+                if on_harvest is not None:
+                    on_harvest(g, out)
+
+            sub = self._run(Cs[pend], sub_init, hook, P=self._tail_size(pend.size))
+            out["repacks"] += 1
+            out["chunks"] += sub["chunks"]
+            pend = pend[sub["pending"]]
         return out
 
     def _put_replicated(self, x):
@@ -446,7 +514,8 @@ class BatchedADMM:
             emit(ids[final], out, ids[final])
 
         t0 = time.perf_counter()
-        out = self._run(Cs, on_harvest=hook_main)
+        self._extra_compile_s = 0.0
+        out = self._run_repacking(Cs, None, hook_main)
         conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
         evicted = np.zeros(B, bool)
         rescue_s = 0.0
@@ -459,13 +528,17 @@ class BatchedADMM:
                 compile_time += c_s
                 t0 += c_s  # keep compilation out of the solve time
                 t1 = time.perf_counter()
-                sub = rescue._run(Cs[ev], init={k: out[k][ev] for k in ("X", "Z", "U", "rho", "iters")},
-                                  on_harvest=lambda ids, o: emit(ev[ids], o, ids))
+                rescue._extra_compile_s = 0.0
+                sub = rescue._run_repacking(Cs[ev], {k: out[k][ev] for k in ("X", "Z", "U", "rho", "iters")},
+                                            lambda ids, o: emit(ev[ids], o, ids))
+                compile_time += rescue._extra_compile_s
+                t0 += rescue._extra_compile_s
                 rescue_s = time.perf_counter() - t1
                 for k in ("X", "U", "rho", "iters", "r", "s"):
                     out[k][ev] = sub[k]
                 conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
-        solve_time = time.perf_counter() - t0
+        compile_time += self._extra_compile_s
+        solve_time = time.perf_counter() - t0 - self._extra_compile_s
 
         X = out["X"]
         primal = np.einsum("bij,bij->b", C_np, X.astype(np.float64)) + offset
@@ -480,6 +553,7 @@ class BatchedADMM:
                                 if self._warm_chunks else None,
                                 "fused_active": self.fused_active,
                                 "slots": out["slots"], "refills": out["refills"],
+                                "repacks": out.get("repacks", 0),
                                 "chunks": out["chunks"],
                                 "fallback_after": self.limit if self.uses_fallback else None,
                                 "evicted": int(evicted.sum()), "rescue_s": rescue_s,
