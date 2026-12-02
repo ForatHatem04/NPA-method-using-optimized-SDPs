@@ -26,6 +26,12 @@ Families: "full" (Gaussian coefficients on the full probability table) or
 "mixed" (correlators + lam x marginals, binary outcomes; lam = 0 is XOR games).
 Every stage uses compaction with --slots device slots.
 
+Early stop (--cert-every, default 500): within a stage, active instances are
+certified every N iterations on CPU threads, and an instance stops as soon as its
+certified bound is <= L + delta (it is settled; no need to reach the residual
+tolerance). The bound recorded is recomputed from the final state; in the rare
+case it is no longer <= L + delta, the instance simply goes on to the next stage.
+
 Results: per-instance arrays in results/census_<label>.npz (git-ignored), and a
 summary (fractions settled per stage, time per stage, gap statistics) in the
 run log.
@@ -66,7 +72,7 @@ class StageRunner:
             self._ms[level] = build_moment_structure(self.sc, level)
         return self._ms[level]
 
-    def run(self, name, level, st, cg, workers=None, dtype=None):
+    def run(self, name, level, st, cg, workers=None, dtype=None, target=None):
         import jax.numpy as jnp
         from ..builder import objective_matrices
         from ..solvers.admm_jax import BatchedADMM
@@ -78,13 +84,16 @@ class StageRunner:
         if P > B:  # pad with copies of instance 0; discarded afterwards
             C = np.concatenate([C, np.repeat(C[:1], P - B, 0)])
             off = np.concatenate([off, np.repeat(off[:1], P - B)])
+            if target is not None:
+                target = np.concatenate([target, np.repeat(target[:1], P - B)])
         dtype = dtype or self.dtype
         key = (name, level, dtype)
         if key not in self._solvers:
             self._solvers[key] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype),
                                              devices=self.devices)
-        res, cert, timing = self._solvers[key].solve_certify(C, off, workers=workers)
+        res, cert, timing = self._solvers[key].solve_certify(C, off, workers=workers, target=target)
         return {"bound": cert["bound"][:B], "iters": res.iters[:B], "converged": res.converged[:B],
+                "cert_stopped": int(res.stopped_early[:B].sum()),
                 "solve_s": res.solve_time, "compile_s": res.compile_time,
                 "certify_s": timing["tail_s"],  # certification time NOT hidden behind the solve
                 "padded_to": P}
@@ -112,6 +121,9 @@ def main(argv=None):
     p.add_argument("--max-iter", type=int, default=20000)
     p.add_argument("--delta-rel", type=float, default=1e-4,
                    help="settle if bound <= L + delta_rel * local range")
+    p.add_argument("--cert-every", type=int, default=500,
+                   help="stop an instance as soon as its certified bound settles it (bound <= "
+                        "L + delta), checked every N iterations; 0 = off (run to tolerance)")
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--out", default=None, help="npz path (default results/census_<label>.npz)")
     p.add_argument("--devices", default="1",
@@ -135,14 +147,15 @@ def main(argv=None):
 
     sc = Scenario(*SCEN[args.scenario])
     levels = args.levels.split(",")
-    screen_st = ADMMSettings(tol=args.tol, max_iter=args.screen_iters, slots=args.slots,
+    cev = args.cert_every or None
+    screen_st = ADMMSettings(tol=args.tol, max_iter=args.screen_iters, slots=args.slots, cert_every=cev,
                              psd_projection="poly-half", poly_dtype="float16")
     refine_st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, psd_projection=args.projection,
-                             slots=args.slots,
+                             slots=args.slots, cert_every=cev,
                              matmul_precision="highest" if args.projection != "eigh" else None)
     stages = ([] if args.no_screen else [("screen", levels[0], screen_st)])
     stages += [(f"L{lvl}", lvl, refine_st) for lvl in levels]
-    polish_st = ADMMSettings(tol=args.polish_tol, max_iter=100000, slots=args.slots)
+    polish_st = ADMMSettings(tol=args.polish_tol, max_iter=100000, slots=args.slots, cert_every=cev)
     if not args.no_polish:
         stages.append(("polish", levels[-1], polish_st))
     stage_dtype = {"polish": "float64"}
@@ -216,7 +229,8 @@ def main(argv=None):
                 idx = idx[prev - L[idx] <= args.polish_margin * (L[idx] - Lmin[idx])]
             if idx.size == 0:
                 continue
-            r = runner.run(name, level, st, cg[idx], workers=args.workers, dtype=stage_dtype.get(name))
+            r = runner.run(name, level, st, cg[idx], workers=args.workers, dtype=stage_dtype.get(name),
+                           target=L[idx] + delta[idx])
             out[f"bound_{name}"][start + idx] = r["bound"]
             iters[name][start + idx] = r["iters"]
             ok = r["bound"] <= L[idx] + delta[idx]
@@ -224,6 +238,7 @@ def main(argv=None):
             active[idx[ok]] = False
             s = stats[name]
             s["instances"] += int(idx.size); s["settled"] += int(ok.sum())
+            s["cert_stopped"] = s.get("cert_stopped", 0) + r["cert_stopped"]
             s["padded_instances"] += int(r["padded_to"])
             for k in ("solve_s", "certify_s", "compile_s"):
                 s[k] += r[k]

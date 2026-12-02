@@ -599,6 +599,99 @@ GEMMs and eigh are cuBLAS/cuSOLVER custom calls it does not count (XLA/analytic
   and putting the tensor cores to work. Candidate: a JAX Pallas (Triton) kernel.
   Also padding n to multiples of 16 for the tensor cores.
 
+### 2026-12-02 · First notebook run (Kaggle T4, `quick`, 192 configs, commit `d1add46`) and L4 fused check
+
+**Data.** The Kaggle `runs.jsonl` was never downloaded; the per-configuration
+console lines were recovered from the notebook output with
+`python -m batchnpa.bench.parse_console` into
+[`runs/kaggle-t4-quick.console.jsonl`](runs/kaggle-t4-quick.console.jsonl)
+(sweep `ca7c43c5db2c`; printed fields only, `"source": "console"`). The
+machine had two T4s but only `cuda:0` was used (`--devices` defaulted to 1).
+The notebook now passes `--devices all` when there are several GPUs and
+writes the log straight to `/kaggle/working`. L4 rows:
+`results/modal/fusedcheck-l4-stress.jsonl` (run log `docs/runs/runs.jsonl`,
+label `fusedcheck-l4-stress`).
+
+Certified bounds/s, FP32 (FP64: eigh only), tol 1e-5, compaction B/4 slots:
+
+| case (n) | B | eigh mask | eigh compact | poly mask | poly compact | screen16 mask | eigh FP64 compact | it median/max (poly compact) | evicted |
+|---|---|---|---|---|---|---|---|---|---|
+| CHSH 1 (5) | 64 | 877 | 459 | 684 | 316 | 710 | 292 | 200/450 | 0 |
+| CHSH 1 (5) | 4096 | 9280 | 12874 | 20152 | 14686 | 10552 | 2594 | 150/800 | 0 |
+| I3322 1+AB (16) | 64 | 156 | 116 | 48 | 42 | 630 | 32 | 550/3950 | 1 |
+| I3322 1+AB (16) | 256 | 344 | 339 | 164 | 190 | 2360 | 61 | 500/4100 | 6 |
+| I3322 1+AB (16) | 4096 | 125 | 432 | 136 | 409 | 5053 | 38 | 500/14700 | 47 |
+| CGLMP₃ 1+AB (25) | 64 | 113 | 77 | 64 | 50 | 639 | 9 | 550/2400 | 1 |
+| CGLMP₃ 1+AB (25) | 256 | 130 | 284 | 181 | 173 | 1333 | 25 | 500/3250 | 2 |
+| CGLMP₃ 1+AB (25) | 4096 | 46 | 156 | 65 | 194 | 1561 | 13 | 500/9500 | 59 |
+| I3322 L2 (28) | 64 | 26 | 30 | 23 | 25 | 611 | 3 | 1000/8400 | 2 |
+| I3322 L2 (28) | 1024 | 16 | 49 | 36 | 82 | 1463 | 6 | 900/20000 | 58 |
+| I3322 L2 (28) | 4096 | 16 | 51 | 36 | 78 | 1450 | 5 | 950/20000 | 215 |
+
+- **The slow tail sets the throughput.** Median ≈ 500–1000 iterations, maximum
+  up to the 20 000 cap; past B ≈ 1024 bounds/s stop growing. Compaction (≈3×)
+  and poly (≈1.6×) do not remove it.
+- **Compaction loses for small batches and tiny matrices** (B = 64; CHSH n = 5
+  at every B ≤ 1024). → `slots="auto"` / sweep mode `auto`: compact iff
+  B ≥ 256 and n ≥ 16.
+- The stall-based fallback still evicts ≈5 % at L2, B = 4096 (was 12 %).
+- FP64 on a T4 is unusable (2–6 bounds/s at L2): FP64 belongs in the CPU or
+  A100/H100 polish stage only. `warm16` gives nothing over `poly-single`.
+- Agrees with the Modal T4 entry above (`8e1890a`) within ≈10–20 %.
+
+**L4 (Ampere, Triton) fused kernel, ms per batch iteration, × eigh:**
+
+| case (n) | B | eigh | poly-single | poly-fused | screen16-fused |
+|---|---|---|---|---|---|
+| I3322 L2 (28) | 1024 | 1.46 | 0.79 (1.9×) | 0.57 (2.6×) | 0.46 (3.2×) |
+| CGLMP₃ L2 (41) | 1024 | 6.96 | 2.69 (2.6×) | 2.02 (3.5×) | 1.64 (4.3×) |
+| I3322 1+AB+AAB+ABB (52) | 256 | 2.32 | 0.84 (2.8×) | 0.50 (4.6×) | 0.42 (5.5×) |
+
+The fused kernel works on Ampere and is 1.3–1.7× faster than the unfused
+polynomial; bounds agree with eigh to ≈0.01–0.03 (200 fixed iterations).
+
+**Bug found:** two L4 configurations (`poly-single-tf32` n = 28 and
+`poly-fused` n = 52, both B = 1024) died in certification with
+`LinAlgError: Eigenvalues did not converge`: a diverged (non-finite) iterate
+reached the host, and one bad instance failed the whole configuration.
+
+**Fixes (this commit):**
+1. *Robust certification.* A non-finite dual gives bound = +inf and `ok = False`
+   (valid, never settles anything); if LAPACK fails on a finite matrix,
+   λ_max falls back to the Gershgorin bound (valid, looser). In the solver, a
+   slot with non-finite residuals is done at once; with a polynomial
+   projection it is restarted from scratch by the eigh rescue. Sweep rows
+   record `nonfinite` and `cert_failed`.
+2. *Kaggle data recovered* (above), notebook fixed.
+3. *Re-packing measurement:* sweep preset `tail` (modes `mask`,
+   `compact-norepack`, `compact`, `auto`); rows record `repacks`.
+4. *Early stop on the certified bound* (`cert_every`): active instances are
+   certified on CPU threads, overlapped with the device. With a target
+   (`solve(target=...)`), an instance stops once bound ≤ target: rigorous. The
+   census now passes its settle threshold L + δ as the target (`--cert-every`,
+   default 500), so settled instances no longer run to tolerance. A
+   heuristic gap rule (`cert_gap`: bound − ⟨C, X⟩ ≤ gap with residual ≤
+   `cert_max_r`) also exists, but ⟨C, X⟩ is not a lower bound and overshoots:
+   on 64 I3322 instances (FP64) with gap 1e-2 and `cert_max_r` 1e-4, the true
+   gap reached 3.4e-3 at 1+AB but 3.9e-2 at L2 (looser gates: up to 0.5). Its
+   iteration savings are large (L2 max 22 450 → 3 950), but tightness is not
+   guaranteed; bounds stay valid either way.
+5. *Auto batch mode* (`slots="auto"`), from the table above.
+
+CPU smoke test of the `tail` preset (laptop, exploratory: dirty tree, 1 repeat),
+I3322 1+AB, B = 512, FP32, certified bounds/s:
+
+| projection | mask | compact, no re-packing | compact + re-packing | auto |
+|---|---|---|---|---|
+| eigh | 7.3 | 27.3 | **45.7** | 45.6 |
+| poly-single | 31.9 | 53.9 | **63.8** | 62.7 |
+
+Re-packing adds 1.7× (eigh) and 1.2× (poly; its 9 evicted instances already
+finish in a small rescue batch) on top of compaction; auto picks compaction
+here. No non-finite instances, no certification failures. GPU numbers pending:
+`modal run --detach bench_remote/modal_app.py::main --gpu T4,L4 --preset tail`
+and again with `--extra "--cert-every 500 --cert-target-rel 1e-4" --label certstop`.
+
 ---
 
 ## Open issues
@@ -610,7 +703,7 @@ GEMMs and eigh are cuBLAS/cuSOLVER custom calls it does not count (XLA/analytic
    instead.
 4. **λ_max error term.** It uses a LAPACK backward-error bound, not interval
    arithmetic. Consider Rump's Cholesky test if a fully verified bound is needed.
-5. **No GPU numbers yet.** First: `quick` preset on a Colab/Kaggle T4; then V100/A100 and Modal.
+5. ~~No GPU numbers yet~~: Modal T4/L4 and Kaggle T4 `quick` done; V100/A100/H100 pending.
 6. **Census prerequisites:** local bound by enumerating deterministic
    strategies (64 for 3322, 81 for CGLMP₃); running several levels on the
    same instances; compaction for random batches (stragglers).
@@ -629,9 +722,16 @@ GEMMs and eigh are cuBLAS/cuSOLVER custom calls it does not count (XLA/analytic
     50 000 iterations): consider Anderson acceleration or warm starts from the
     previous level (lower levels are leading principal submatrices).
 15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
-16. **Stagnation-based fallback** instead of a fixed fallback_after (see the T4 L2 rows).
+16. ~~Stagnation-based fallback~~ (`d1add46`); still ≈5 % evicted at L2, B = 4096.
 17. **Fused polynomial-projection kernel** (Pallas/Triton): one kernel per
     matrix, intermediates on-chip; expected to lift the T4 numbers from ~20 %
     of bandwidth toward the compute roof.
-18. **Tail re-packing** in compaction (smaller slot count for the last instances).
+18. ~~Tail re-packing~~ (`acd19ba`); GPU measurement pending (preset `tail`).
 19. **A100/H100 stress runs** (TF32 and FP16 tensor cores).
+20. **Certified early stop on GPU**: measure the census speed-up from
+    `--cert-every` (target = L + δ) on a T4/L4 census run.
+21. **A rigorous gap stop** needs a valid *lower* bound (a feasible quantum
+    point, e.g. from a see-saw or a PSD-and-affine repair of X); the current
+    `cert_gap` rule is a heuristic.
+22. **Non-finite iterates** at TF32 / fused n = 52, B = 1024 on the L4: find the
+    cause (scaling? FP32 accumulation?), now that they no longer crash the run.
