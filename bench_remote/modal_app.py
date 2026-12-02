@@ -33,10 +33,12 @@ ROOT = Path(__file__).resolve().parents[1]
 VOLUME = "batchnpa-results"
 
 image = (
-    modal.Image.debian_slim(python_version="3.11")
-    # Pinned for reproducibility (jax[cuda12] resolved to 0.10.2 on 2026-11-30; the
-    # laptop CPU environment has 0.12.1). absl-py is needed by Pallas GPU registration.
-    .pip_install("jax[cuda12]==0.10.2", "numpy", "scipy", "nvidia-ml-py", "absl-py")
+    # Python 3.12: JAX 0.12.x has no 3.11 wheels.
+    modal.Image.debian_slim(python_version="3.12")
+    # Pinned to the same JAX as bench_remote/gpu_benchmark.ipynb (Colab/Kaggle) and the
+    # laptop CPU environment, so GPU results are comparable across platforms.
+    # absl-py is needed by Pallas GPU registration.
+    .pip_install("jax[cuda12]==0.12.1", "numpy", "scipy", "nvidia-ml-py", "absl-py")
     .add_local_dir(ROOT, remote_path="/root/repo",
                    ignore=[".venv", ".git", "docs", "results", "**/__pycache__", "*.lic", "**/*.lic",
                            "*.egg-info", ".pytest_cache"])
