@@ -112,10 +112,43 @@ batchnpa/
   solvers/   common.py, admm_jax.py, admm_numpy.py, reference.py, cpu/ (C++ kernel, Phase 4)
   certify/   bounds.py
   parallel/  (MPI driver, pipeline — Phases 5–6)
-  bench/     run.py, configs/
+  bench/     run.py, sweep.py, census.py, roofline.py, parse_console.py
+  pilot/     CHSH level-1 pilot with exact certificates (see below)
   slurm/     (Phase 6)
-tests/       test_builder.py, test_solvers.py, test_admm_jax.py
+bench_remote/  Modal app, Colab/Kaggle notebook, Slurm script
+notebooks/   chsh_gpu.ipynb (pilot on a free GPU)
+benchmarks/  pilot results (CPU)
+tests/
 ```
+
+## CHSH pilot with exact certificates (`batchnpa/pilot`)
+
+A self-contained first implementation: CHSH and arbitrary real two-setting,
+two-outcome full-correlation objectives at NPA level 1, solved as one JAX batch,
+with a CPU verifier that returns a **rigorous interval** for each optimum
+(rational arithmetic for the dual side, an explicit strategy for the lower
+side). On an Apple M4 CPU, CHSH and 63 seeded random objectives all certified
+to an interval width below 1e-4 (widest 4.272e-5); the CHSH interval contains
+2√2. [Five CPU repeats](benchmarks/cpu-pilot.json) ·
+[Exact certificates](benchmarks/cpu-pilot-certificates.jsonl) ·
+[Independent SCS comparison](benchmarks/cpu-pilot-scs.json) ·
+[GPU notebook](notebooks/chsh_gpu.ipynb) ·
+[Research proposal and compute request](docs/research-credits.md)
+
+```sh
+pip install -e '.[test]'
+python -m pytest -q tests/test_pilot_chsh.py
+python -m batchnpa.pilot.bench --batch-size 64 --seed 42 --repeats 5 --records pilot.jsonl
+python -m batchnpa.pilot.check_reference pilot.jsonl          # SCS (or --solver MOSEK)
+```
+
+*What the certificate proves.* For coefficient matrix W the objective is
+Σ Wᵢⱼ⟨AᵢBⱼ⟩ with unit-norm observables; their real Gram matrix X is PSD with
+unit diagonal. Any y with diag(y) − C PSD gives the upper bound Σyᵢ (weak
+duality); the verifier repairs the ADMM diagonal if needed and checks it
+exactly. For the lower bound it fixes Alice's overlap and aligns each Bob vector
+with its weighted Alice sum, rounding norms down with an integer square root.
+[Cleve et al.](https://arxiv.org/abs/quant-ph/0404076)
 
 ## Technical history and run log
 

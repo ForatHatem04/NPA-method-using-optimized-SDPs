@@ -422,7 +422,9 @@ class BatchedADMM:
             done = np.asarray(state[4])      # ... while reading chunk k's flags
             occ = slot >= 0
             if cx is not None:
-                if cfut is not None and cfut[0].done():
+                if cfut is not None:
+                    # applied exactly one chunk after submission (waiting if needed), so
+                    # results do not depend on thread timing (reproducible, resumable)
                     hit_mask, sl_c, lid_c = cfut[0].result(), cfut[1], cfut[2]
                     hit = sl_c[hit_mask & (slot[sl_c] == lid_c)]  # instance still in its slot
                     cstop[hit] = True
