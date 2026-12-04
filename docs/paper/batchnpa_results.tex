@@ -1,0 +1,558 @@
+% BatchNPA: technical report of benchmark results to date.
+% Build: latexmk -pdf batchnpa_results.tex   (or upload docs/paper/ to Overleaf)
+% Every number below comes from docs/HISTORY.md or docs/runs/runs.jsonl;
+% the source of each table is given in its caption.
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+
+\newcommand{\sci}[2]{\ensuremath{#1{\times}10^{#2}}}
+\newcommand{\todo}[1]{\textcolor{red!70!black}{[TODO: #1]}}
+\newcommand{\proj}{\Pi}
+\newcommand{\psd}{\mathbb{S}^n_{+}}
+\newcommand{\tr}{\operatorname{tr}}
+\newtheorem{proposition}{Proposition}
+
+\title{BatchNPA: Throughput-Oriented, Certified NPA Bounds\\for Batches of Bell Inequalities\\[4pt]
+\large Technical report of results to date (development snapshot)}
+\author{Forat Hatem\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}, branch \texttt{FT-initial-research-FHM}}
+\date{30 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We solve many NPA semidefinite relaxations at once: one per Bell inequality, all
+sharing the same moment-matrix structure. A batched ADMM solver advances the
+whole batch in one compiled kernel, and every instance receives a
+\emph{certified} upper bound on its quantum value, computed in FP64 from the
+approximate dual by a weak-duality argument. Because the certificate is valid
+for any dual matrix, the solver may run in reduced precision and may replace
+the eigendecomposition in the PSD projection with a factorization-free
+composite polynomial~\cite{kang2025} that uses only matrix multiplications.
+This report collects the results obtained so far: correctness against known
+values and MOSEK; a fix for a stall in the adaptive penalty rule; the accuracy
+of the polynomial projection inside ADMM, down to FP16; multi-core scaling;
+first NVIDIA T4 measurements, where compaction of finished instances raises
+throughput $3.4$--$14\times$; and a census of random Bell inequalities showing
+how marginal terms break the exactness of NPA level~1.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Introduction and contributions}
+%======================================================================
+The NPA hierarchy~\cite{npa2007,npa2008} bounds the maximal quantum value of a
+Bell inequality by a sequence of SDPs. Many tasks need such bounds for
+\emph{many} inequalities: surveys of random or structured Bell expressions,
+parameter sweeps, and dataset generation. In these tasks every SDP has the
+same structure and only the objective changes. Interior-point solvers such as
+MOSEK~\cite{mosek} handle them one at a time, and existing GPU SDP solvers
+target a single large problem. We pursue three contributions:
+
+\begin{enumerate}
+\item \textbf{Batching across Bell inequalities.} Many independent NPA
+  problems with shared structure are solved together. Existing GPU solvers
+  batch cones \emph{inside} one problem, and the quantum-information GPU work
+  of Boghiu and Simonov~\cite{boghiu} solves problems one at a time.
+\item \textbf{Precision as a free knob, because of certification.} Iterate in
+  FP32 or lower and certify every bound in FP64. A low-precision solve cannot
+  produce a wrong bound, only a looser one, and the looseness is measured.
+\item \textbf{Batched, factorization-free PSD projection.} Composite polynomial
+  filtering~\cite{kang2025} replaces the eigendecomposition with matrix
+  multiplications, which suit tensor cores. We apply it batched, inside NPA,
+  followed by certification.
+\end{enumerate}
+As a scientific demonstration we are building a \emph{hierarchy-tightness
+census}: certified bounds at NPA levels $1$, $1{+}AB$ and $2$ for large numbers
+of random inequalities (Section~\ref{sec:census}).
+
+%======================================================================
+\section{Problem formulation}
+%======================================================================
+\paragraph{Scenario and operators.} A bipartite scenario has $m_A, m_B$ inputs
+and $d_A, d_B$ outputs. In Collins--Gisin (CG) form the last outcome of every
+measurement is dropped, leaving projectors $A_{a|x}$ ($a<d_A{-}1$) and $B_{b|y}$.
+The moment matrix of level $\ell$ is indexed by a list of operator words
+$S_1=\mathbb{1}, S_2,\dots,S_n$. Level 1 uses $\{\mathbb{1}\}\cup\{A\}\cup\{B\}$,
+level $1{+}AB$ adds $\{AB\}$, and level 2 adds $\{AA'\}\cup\{BB'\}$. Entry
+$\Gamma_{ij}=\langle S_i^\dagger S_j\rangle$.
+
+\paragraph{Equality structure.} Each word $S_i^\dagger S_j$ is reduced with
+idempotence ($P^2=P$), orthogonality ($A_{a|x}A_{a'|x}=0$ for $a\neq a'$) and
+Alice--Bob commutation. Because the coefficients are real, $w$ is identified with
+$w^\dagger$. Entries with equal reduced words form a \emph{group}. Words equal to
+$\mathbb{1}$ or $0$ form fixed groups (value 1 or 0); all other groups are free.
+The affine set is
+\[
+  \mathcal{A}=\Bigl\{X = F_0 + \textstyle\sum_k y_k F_k\Bigr\},
+\]
+where $F_k$ is the indicator of free group $k$ and $F_0$ fixes the constant
+entries. Table~\ref{tab:sizes} gives the resulting sizes.
+
+\paragraph{Objective.} A Bell expression is a CG coefficient vector $g$. Each
+coefficient is spread evenly over the entries of its group, giving a matrix
+$C$ with $\langle C,\Gamma\rangle+g_0$ equal to the Bell value. Every instance
+$b$ of a batch solves
+\begin{equation}\label{eq:sdp}
+  p_b^\star=\max_X\ \langle C_b,X\rangle + g_{0,b}\quad\text{s.t.}\quad X\in\mathcal{A},\ X\succeq 0 .
+\end{equation}
+
+\begin{table}[t]\centering\small
+\caption{Moment-matrix size $n$ per scenario and level, checked against the
+literature. CHSH level 1 has 11 groups (1 fixed). Source: HISTORY, Phases 1--2.}
+\label{tab:sizes}
+\begin{tabular}{lccc}\toprule
+Scenario ($m_A m_B d_A d_B$) & Level 1 & $1{+}AB$ & Level 2\\\midrule
+CHSH (2222) & 5 & 9 & 13\\
+I3322 (3322) & 7 & 16 & 28\\
+CGLMP$_3$ (2233) & 9 & 25 & 41\\\bottomrule
+\end{tabular}
+\end{table}
+
+%======================================================================
+\section{Method}
+%======================================================================
+\subsection{Batched ADMM}
+With the splitting $X=Z$ and scaled dual $U$, every instance runs~\cite{wen2010,boyd2011}
+\begin{align*}
+  X &\leftarrow \proj_{\mathcal{A}}\bigl(Z-U+C/\rho\bigr) &&\text{(group averaging; set fixed entries)}\\
+  Z &\leftarrow \proj_{\psd}(X+U) &&\text{(PSD projection, Section~\ref{sec:proj})}\\
+  U &\leftarrow U+X-Z .
+\end{align*}
+All arrays have shape $(B,n,n)$. A single \texttt{jit}-compiled JAX~\cite{jax}
+kernel performs 50 iterations for the whole batch, after which the host reads
+only the convergence mask. Each instance has its own $\rho$ and convergence
+flag; converged instances are frozen (\emph{masking}). Instances stop when the
+relative primal and dual residuals are both below \texttt{tol}.
+
+\paragraph{Penalty schedule and scaling.} Every objective is normalized to
+$\|C\|_F=1$, and the normalization is undone for the dual. $\rho$ starts at
+$\rho_0=0.25$ and is rebalanced from the residual ratio ($\times$/$\div 2$ when
+the ratio exceeds 10). The interval between updates \emph{doubles} after each
+update, so $\rho$ eventually stays fixed and the standard ADMM convergence
+guarantee applies. The reason for this design is in Section~\ref{sec:stall}.
+
+\subsection{PSD projection}\label{sec:proj}
+\paragraph{Exact.} $\proj_{\psd}(V)=Q\max(\Lambda,0)Q^\top$ via a batched
+\texttt{eigh}.
+
+\paragraph{Factorization-free~\cite{kang2025}.} With $s=\|V\|_F\ge\|V\|_2$ and
+$X_0=V/s$,
+\[
+  \proj_{\psd}(V)\approx \tfrac{s}{2}\,X_0\bigl(I+f_T\circ\dots\circ f_1(X_0)\bigr),
+  \qquad f_t(y)=a_ty+b_ty^3+c_ty^5 ,
+\]
+where the composite approximates $\operatorname{sign}$ on $[-1,-\epsilon]\cup[\epsilon,1]$
+with $\epsilon=10^{-3}$. Each quintic costs three matrix products
+($Y^2$, $Y^4$, $Y(aI+bY^2+cY^4)$), and the final product with $X_0$ costs one,
+giving 31 GEMMs for the single-precision filter ($T=10$) and 22 for the
+half-precision filter ($T=7$). The coefficients were checked digit by digit
+against Tables~1--2 of~\cite{kang2025} (v2). Our deviations from the paper:
+(i)~we scale by $\|V\|_F$ instead of a Lanczos bound, which costs fewer than
+$\log_{10}\sqrt{n}<1$ digit at $n\le 41$; (ii)~in half precision we omit the
+paper's stability rescaling ($\div1.01$) after the \emph{last} step, because it
+leaves $\operatorname{sign}\approx0.99$ (a 0.5\,\% bias). Without any rescaling,
+FP16 overflows.
+
+\subsection{Certification}
+\begin{proposition}[Certified bound]\label{prop:cert}
+Let $Y$ be any symmetric matrix, and let $r_g=\sum_{(i,j)\in g}(C-Y)_{ij}$ for
+each group $g$. Then every quantum moment matrix $\Gamma$ satisfies
+\[
+  \langle C,\Gamma\rangle+g_0 \;\le\; g_0+\sum_{g\ \text{fixed}} v_g r_g
+  + \sum_{k\ \text{free}} |r_k| + n\,\max\bigl(0,\lambda_{\max}(Y)\bigr).
+\]
+\end{proposition}
+\begin{proof}[Sketch]
+Write $\langle C,\Gamma\rangle=\langle C-Y,\Gamma\rangle+\langle Y,\Gamma\rangle$.
+The first term equals $\sum_{\text{fixed}}v_gr_g+\sum_k y_kr_k$, and $|y_k|\le1$
+because every moment is the expectation of a product of projectors. For the
+second, $\Gamma\succeq0$ and $\tr\Gamma\le n$ (each diagonal entry is at most 1),
+so $\langle Y,\Gamma\rangle\le\lambda_{\max}^+(Y)\,n$.
+\end{proof}
+We take $Y=\sigma\rho U$ from ADMM ($\sigma$ undoes the objective scaling) and
+shift it on each free group so that $r_k\approx0$. In FP64 we add rounding
+slack: a backward-error bound $10\,n\,\varepsilon\|Y\|_F$ on $\lambda_{\max}$, and
+$n^2\varepsilon\sum|\cdot|$ on the sums. This is the post-processing idea of
+VSDP~\cite{jansson2008}. Since the bound holds for \emph{any} $Y$, an
+inaccurate or low-precision solve can only loosen it. \emph{Caveat:} the
+$\lambda_{\max}$ error term is a backward-error bound, not interval arithmetic.
+
+\subsection{Batch sharding over devices}
+The batch is split over $D$ devices with \texttt{jax.shard\_map}: each device
+runs the full ADMM step on its own slice, with no communication, and the batch
+is padded to a multiple of $D$. On CPU, JAX can present the cores as $D$
+devices; the same code splits a batch over several GPUs.
+
+\subsection{Compaction, fallback and overlap}\label{sec:compaction}
+Instances converge at very different rates (median 500 vs.\ maximum $>$10\,000
+iterations on I3322 $1{+}AB$). With \emph{compaction} the device holds a fixed
+number $P$ of slots: once at least $10\,\%$ of them have finished, their results
+are gathered on the device, copied to the host, and queued instances take the
+slots. The $\rho$ schedule is applied per instance, so an instance's trajectory
+does not depend on when it enters a slot; compaction and masking give identical
+iterates (tested). Polynomial-projection instances not converged after 3000
+iterations are handed to an \texttt{eigh} solver that continues from their
+state. One 50-iteration chunk is always in flight while the host reads the
+previous chunk's flags, and finished instances are certified on CPU threads
+while the device keeps solving.
+
+\subsection{Census pipeline}\label{sec:census-method}
+For each random inequality we compute the local bound $L$ exactly, by
+enumerating all deterministic strategies (16/64/81 for 2222/3322/CGLMP$_3$).
+We then run stages \emph{screen} (level 1, FP16 polynomial, 300 iterations)
+$\to$ L1 $\to$ L1{+}AB $\to$ L2 (FP32, to \texttt{tol}). Each stage runs only on
+undecided instances. An instance is settled when its certified bound satisfies
+$b\le L+\delta$, which certifies that any quantum violation is below $\delta$;
+here $\delta=10^{-4}(L-L_{\min})$. Higher levels only lower the bound, so a
+settled instance needs no further stages.
+
+%======================================================================
+\section{Experimental setup}
+%======================================================================
+\paragraph{Hardware.} All results so far are from a development laptop: an
+Intel Core i7-10750H (6 cores / 12 threads, 2.60\,GHz) with 15\,GB RAM, running
+the JAX CPU backend. No GPU was used. Planned GPUs: T4 and P100
+(Colab/Kaggle), V100 and A100 (cluster), and T4/L4/A10G/A100/H100 (Modal).
+
+\paragraph{Software.} Python 3.12.3, NumPy 2.5.5, SciPy 1.18.1, JAX/jaxlib
+0.12.1, MOSEK 11.2.9 (1 thread, tolerance $10^{-8}$), Clarabel~\cite{clarabel}
+via CVXPY.
+
+\paragraph{Protocol.} Random instance $i$ uses seed $\text{base}+i$ (Gaussian
+coefficients on the full probability table unless stated otherwise).
+Compilation is timed separately and excluded from throughput, and timers stop
+only after the device finishes. Logged runs record the commit, hardware,
+library versions, thread settings and all solver settings in
+\texttt{docs/runs/runs.jsonl}; tables marked \emph{not in log} come from
+exploratory scripts described in \texttt{docs/HISTORY.md}.
+
+\paragraph{Caveats on timings.} (i)~On CPU, XLA's batched \texttt{eigh}
+processes the matrices one after another (about 1.3 cores busy), so every
+laptop \texttt{eigh} timing before Section~\ref{sec:sharding} is effectively
+single-core. (ii)~Some timings were taken while another job was running. Laptop
+timings are for regression tracking only, not for performance claims.
+
+%======================================================================
+\section{Results}
+%======================================================================
+\subsection{Correctness}
+Table~\ref{tab:known} compares our certified bounds with closed-form values and
+with Clarabel.
+
+\begin{table}[t]\centering\small
+\caption{Known values. Certified upper bounds from BatchNPA against analytic
+values and Clarabel. Source: HISTORY, ``Known values verified'' (not in log).}
+\label{tab:known}
+\begin{tabular}{llll}\toprule
+Problem & BatchNPA certified bound & Clarabel & Analytic\\\midrule
+CHSH, level 1 & 2.8284341 & --- & $2\sqrt2=2.8284271$\\
+CGLMP$_3$, $1{+}AB$ & 2.914854 & --- & $1+\sqrt{11/3}=2.914854$\\
+I3322, level 1 & 0.375 & 0.375 & \\
+I3322, $1{+}AB$ & 0.2514709 & 0.2514709 & \\
+I3322, level 2 & 0.2509576$^\dagger$ & 0.2509398 & \\\bottomrule
+\multicolumn{4}{l}{\footnotesize $^\dagger$ADMM had not converged (old $\rho$ rule); still a valid, looser bound.}
+\end{tabular}
+\end{table}
+
+\subsection{Safety and tightness against MOSEK}
+We use 50 random inequalities per case, 9 cases, 450 instances in all. ADMM runs
+in FP32 with tolerance $10^{-5}$. \textbf{No certified bound was below MOSEK's
+value} (beyond $10\times$ MOSEK's tolerance), both before and after the
+stabilization fix. Table~\ref{tab:mosek} reports the cases where the fix
+mattered; on the remaining five cases convergence was already 100\,\% and the
+worst excess stayed at or below \sci{9}{-4}.
+
+\begin{table}[t]\centering\small
+\caption{Certified bound minus MOSEK value, before and after the
+penalty-schedule fix (Section~\ref{sec:stall}). Laptop CPU, JAX FP32, tol
+$10^{-5}$; MOSEK with 1 thread. Source: HISTORY; ``after'' is run
+\texttt{7fe7818ce74d} (commit \texttt{73e4187}).}
+\label{tab:mosek}
+\begin{tabular}{lcccccc}\toprule
+& \multicolumn{2}{c}{Converged} & \multicolumn{2}{c}{Worst bound$-$MOSEK} & \multicolumn{2}{c}{ADMM time [s]}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Case ($n$) & before & after & before & after & before & after\\\midrule
+I3322 $1{+}AB$ (16) & 98\,\% & 100\,\% & \sci{3.1}{-2} & \sci{1.1}{-3} & 18.4 & 3.7\\
+I3322 L2 (28)       & 92\,\% & 100\,\% & \sci{1.2}{-1} & \sci{2.4}{-3} & 106 & 42\\
+CGLMP$_3$ $1{+}AB$ (25) & 96\,\% & 100\,\% & \sci{2.7}{-2} & \sci{2.4}{-3} & 46.6 & 3.9\\
+CGLMP$_3$ L2 (41)   & 100\,\% & 100\,\% & \sci{3.7}{-3} & \sci{3.2}{-3} & 30.7 & 22.0\\\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{ADMM stall and the penalty schedule}\label{sec:stall}
+With $\rho$ rebalanced every 50 iterations, up to 13\,\% of instances on the
+harder cases never converged. In one traced instance (I3322 $1{+}AB$, seed 44),
+the primal residual reached \sci{1.9}{-5} at iteration 1000 and then
+\emph{grew} to \sci{9}{-3}. With $\rho$ fixed, the same instance converged to
+$10^{-15}$ and matched Clarabel (5.645789). FP32 was ruled out: FP64 gave
+identical iteration counts. Table~\ref{tab:variants} shows the variant sweep.
+
+\begin{table}[t]\centering\small
+\caption{ADMM variants: iterations as median / p90 / max (convergence in
+parentheses if below 100\,\%). 30 random instances, NumPy FP64, tol $10^{-6}$,
+max 20\,000. Source: HISTORY (not in log).}
+\label{tab:variants}
+\begin{tabular}{llll}\toprule
+Variant & I3322 $1{+}AB$ & CGLMP$_3$ $1{+}AB$ & I3322 L2\\\midrule
+adapt every 50 (old) & 1050/11405/20000 (90\,\%) & 800/20000/20000 (87\,\%) & 2575/20000/20000 (87\,\%)\\
+fixed $\rho=1$ & 1000/2810/5050 & 750/1650/1750 & 2475/7370/14150\\
+fixed $\rho$ + scaling & 1550/3535/9150 & 1125/2405/4500 & 3625/8125/20000 (97\,\%)\\
+doubling + scaling & 1375/3015/4600 & 1000/2005/2150 & 2750/7195/14300\\
+\; + over-relaxation 1.6 & 1775/4290/8450 & 1225/2610/3700 & 4525/10405/20000 (97\,\%)\\
+\textbf{doubling + scaling, $\rho_0{=}0.25$} & \textbf{925/2505/5200} & \textbf{700/1605/2000} & \textbf{2300/6585/11800}\\\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Factorization-free projection}
+\paragraph{Projection accuracy.} Table~\ref{tab:polyacc} gives the relative
+Frobenius error against \texttt{eigh}. The single-precision filter is accurate
+to about $10^{-6}$, even when most eigenvalues are close to zero (the typical
+shape of ADMM iterates). In BF16 the error is about ten times larger than in
+FP16, so FP16 is the half-precision format to use.
+
+\begin{table}[t]\centering\small
+\caption{Polynomial projection error $\|\tilde\Pi(V)-\Pi(V)\|_F/\|V\|_F$ on
+random $28{\times}28$ matrices. Source: HISTORY (not in log).}
+\label{tab:polyacc}
+\begin{tabular}{lllll}\toprule
+Filter & Compute & GEMMs & Median & Max\\\midrule
+single & FP32 & 31 & \sci{1.2}{-6} & \sci{2.4}{-6}\\
+single, 16/28 eigenvalues $\approx0$ & FP32 & 31 & \sci{1.2}{-5} & \sci{1.6}{-5}\\
+half & FP16 & 22 & \sci{2.5}{-3} & \sci{6.4}{-3}\\
+half & BF16 & 22 & \sci{2.8}{-2} & \sci{1.2}{-1}\\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Inside ADMM.} The single-precision filter behaves like \texttt{eigh}
+on our test batches: CHSH L2 needs 400/3050 iterations (median/max) with both,
+and I3322 $1{+}AB$ 725/4000 vs.\ 725/4050, with median certified excess
+\sci{8.3}{-5} vs.\ \sci{8.8}{-5} and \sci{2.8}{-4} for both. One exception: in a
+1000-instance I3322 $1{+}AB$ batch, one instance ran to the iteration limit with
+the filter while \texttt{eigh} converged (max 7850 iterations). A fallback is
+planned.
+
+The FP16 filter stalls at a residual of about \sci{5}{-3} after roughly 200
+iterations, but \textbf{its certified bounds remain valid}: on CHSH L2 they are
+looser by \sci{1.4}{-2} (median), and are always above the optimum (smallest
+excess \sci{3.1}{-3}). This is contribution~2 in practice: low precision gives
+looser bounds, never wrong ones. Using FP16 for the first 100 iterations only
+(\emph{warm start}) reduces I3322 $1{+}AB$ iterations from 550/4050 to 500/3100
+(median/max) and leaves the bounds unchanged.
+
+\paragraph{Laptop timings (indicative).} I3322 $1{+}AB$, $B=64$, JAX FP32:
+\texttt{eigh} 5.04\,s, single filter 4.34\,s, single filter with TF32 matmul
+setting 4.13\,s, FP16 warm start 3.29\,s, FP16 screening (300 iterations,
+coarse bounds) 0.38\,s, FP64 \texttt{eigh} 6.81\,s. The point of the filter is
+tensor-core throughput on GPU, which is not yet measured.
+
+\subsection{CPU throughput baselines and multi-core scaling}\label{sec:sharding}
+Table~\ref{tab:baseline} lists the first logged single-device runs.
+Table~\ref{tab:sharding} shows the effect of sharding over CPU devices.
+
+\begin{table}[t]\centering\small
+\caption{Logged single-device baselines (laptop, JAX CPU FP32, tol $10^{-5}$,
+5 repeats, medians; named families repeat one inequality, so there are no slow
+outliers). Source: \texttt{runs.jsonl}, commit \texttt{73e4187}.}
+\label{tab:baseline}
+\begin{tabular}{llrrrrr}\toprule
+Run id & Case & $B$ & Iterations & Solve [s] & Certify [s] & Bounds/s\\\midrule
+\texttt{54c44511f04b} & CHSH L1 & 1000 & 100 & 0.37 & 0.11 & 2083\\
+\texttt{7814728b831e} & CGLMP$_3$ $1{+}AB$ & 256 & 1150 & 15.4 & 0.04 & 16.6\\
+\texttt{5e3894af2968} & I3322 $1{+}AB$ & 256 & 2000 & 11.5 & 0.04 & 22.2\\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]\centering\small
+\caption{Sharding a 1000-instance random I3322 $1{+}AB$ batch over CPU
+devices (6 physical cores). Timings are noisy because another job was
+running. Source: HISTORY (not in log).}
+\label{tab:sharding}
+\begin{tabular}{rrrr}\toprule
+CPU devices & \texttt{eigh} [s] & cores busy & single filter [s]\\\midrule
+1 & 194 & 1.3 & 155\\
+6 & 60 & 6.1 & 90\\
+12 & 60 & 10.1 & 74\\\bottomrule
+\end{tabular}
+\end{table}
+Sharding over 6 devices gives a $3.3\times$ speed-up for \texttt{eigh}; 12
+devices give nothing more, consistent with 6 physical cores. The remaining
+limit is the slowest instances (median 500 iterations, maximum 7850): each
+device waits for the slowest instance in its slice, which motivates
+\emph{compaction}.
+
+\subsection{First GPU measurements (NVIDIA T4)}\label{sec:gpu}
+Runs on Modal (T4, 16\,GB). Table~\ref{tab:t4} compares masking and compaction
+after the fixes of Section~\ref{sec:compaction}. Before them, throughput
+\emph{fell} with batch size (I3322 $1{+}AB$ \texttt{eigh}: 324, 124, 133 bounds/s
+at $B=256, 1024, 4096$), because the maximum iteration count grew with $B$; the
+polynomial projection stalled on rare instances (38 bounds/s at $B=4096$); and
+certification took longer than the solve on easy problems. FP64 iterations cost
+$6$--$12\times$ more than FP32 on the T4 (I3322 $1{+}AB$, $B=4096$: 375\,s vs.\
+30\,s), which supports iterating in FP32 and certifying in FP64.
+
+\begin{table}[t]\centering\small
+\caption{T4, I3322 $1{+}AB$, $B=4096$ random instances, FP32, tol $10^{-5}$.
+Compaction uses $B/4$ slots. Sources: run log, labels \texttt{modal-t4-quick-prefix}
+(before) and \texttt{modal-t4-fixes} (after).}
+\label{tab:t4}
+\begin{tabular}{lrrr}\toprule
+Configuration & Bounds/s & J/bound & vs.\ before\\\midrule
+\texttt{eigh}, masking, before fixes & 133 & 0.507 & 1.0$\times$\\
+\texttt{eigh}, masking & 141 & 0.494 & \\
+\texttt{eigh}, compaction & \textbf{481} & \textbf{0.143} & 3.6$\times$\\
+polynomial, masking, before fixes & 38 & 1.82 & 1.0$\times$\\
+polynomial + fallback, compaction & \textbf{523} & \textbf{0.124} & 13.9$\times$\\
+FP16 screening (coarse bounds) & 6522 & 0.010 & \\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Projection crossover.} Table~\ref{tab:stress} isolates the cost per
+iteration: a fixed 200 iterations, $B=1024$, all instances active. In FP32 the
+polynomial projection beats \texttt{eigh} from $n\approx41$ upward ($1.2$--$1.7\times$),
+and in FP16 by $3$--$3.8\times$ for $n\ge41$. End to end the gain is larger
+($3.3\times$ at $n=41$), because the fallback also moves the slowest instances into
+a small, cheap batch. The T4 has no TF32 support, so TF32 equals FP32 here.
+
+\begin{table}[t]\centering\small
+\caption{T4, ms per batch iteration, $B=1024$, fixed 200 iterations. Roofline
+columns use analytic FLOP counts (XLA's cost analysis does not count cuBLAS or
+cuSOLVER calls on GPU). Source: run log, label \texttt{stress-t4-stress}.}
+\label{tab:stress}
+\begin{tabular}{rl rrr rr}\toprule
+$n$ & Case & \texttt{eigh} & poly FP32 & poly FP16 & \multicolumn{2}{c}{poly FP32 roofline}\\
+\cmidrule(lr){6-7}
+ & & & & & \% FP32 peak & \% bandwidth\\\midrule
+28 & I3322 L2 & 3.02 & 3.30 & 1.73 & 5.2 & 32\\
+41 & CGLMP$_3$ L2 & 12.99 & 7.97 & 3.88 & 6.8 & 28\\
+52 & I3322 $1{+}AB{+}AAB{+}ABB$ & 17.95 & 10.75 & 4.92 & 10.3 & 34\\
+88 & I3322 L3 & 46.12 & 36.38 & 12.28 & 14.7 & 29\\
+89 & CGLMP$_3$ $1{+}AB{+}AAB{+}ABB$ & 49.87 & 41.00 & 16.40 & 13.5 & 26\\
+137 & CGLMP$_3$ L3 & 161.6 & 122.6 & 45.17 & 16.4 & 21\\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Roofline.} Batched small \texttt{eigh} reaches only 1--2\,\% of FP32
+peak. The polynomial kernels reach 5--16\,\% of compute and 21--34\,\% of
+bandwidth: below both roofs, so they are limited by overhead. Each of the 31
+matrix products is a separate small library call whose result goes through
+device memory. Evaluating the whole composite polynomial in one fused kernel,
+with intermediates on chip, would cut memory traffic by roughly $45\times$ and
+make the kernel compute-bound (planned).
+
+\subsection{Census: first results}\label{sec:census}
+\paragraph{Gaussian full-probability inequalities, 3322.} In a 256-instance run,
+the stages settled 2\,\% (FP16 screen), 30\,\% (L1), 64\,\% (L1{+}AB) and 3\,\% (L2),
+leaving 3 undecided. When solved tightly (FP64, tol $10^{-10}$, confirmed with
+Clarabel), all three have a level-2 bound equal to $L$ within $10^{-9}$. They
+were artifacts of FP32 at tol $10^{-5}$, whose bounds sit about $10^{-4}$ above
+the true value, the same size as $\delta$. A final FP64 stage is therefore
+needed. At this $\delta$ the FP16 screen settles few instances: its bounds are
+too coarse.
+
+\paragraph{Which random inequalities violate?} Table~\ref{tab:violation} shows
+that the sampling scheme dominates. Gaussian coefficients on the full
+probability table essentially never show a quantum violation, while
+correlator-only coefficients (XOR games) often do, consistent
+with~\cite{ambainis2012}. For XOR games, however, level~1 is exact
+(Tsirelson~\cite{tsirelson1980}), so there are no hierarchy gaps.
+Table~\ref{tab:lambda} interpolates between the two by adding marginal terms of
+strength $\lambda$.
+
+\begin{table}[t]\centering\small
+\caption{Fraction of random inequalities whose certified level-$1{+}AB$ bound
+exceeds the local bound (512 per cell, tol $10^{-6}$). Source: HISTORY (not in log).}
+\label{tab:violation}
+\begin{tabular}{lcccc}\toprule
+& \multicolumn{2}{c}{Full-probability $\mathcal N(0,1)$} & \multicolumn{2}{c}{Correlator-only $\mathcal N(0,1)$}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Scenario & $>10^{-3}$ range & $>10^{-2}$ range & $>10^{-3}$ range & $>10^{-2}$ range\\\midrule
+2222 & 0.0\,\% & 0.0\,\% & 21.7\,\% & 15.4\,\%\\
+3322 & 0.0\,\% & 0.0\,\% & 50.6\,\% & 33.2\,\%\\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]\centering\small
+\caption{3322, correlators plus $\lambda\times$ random marginals, 512 certified
+instances per $\lambda$ (CPU, 6 devices). Gaps are relative to the local range,
+medians over instances where both levels ran. ``$\approx0$'' means below the
+FP32 noise floor (about $10^{-4}$, from the $\lambda=0$ control). Source: run log,
+labels \texttt{census-3322-mixed-lam*}.}
+\label{tab:lambda}
+\begin{tabular}{cccc}\toprule
+$\lambda$ & Violating ($>10^{-3}$) & Gap L1$-$L1{+}AB & Gap L1{+}AB$-$L2\\\midrule
+0 & 54.5\,\% & $\approx0$ (\sci{-6}{-5}) & $\approx0$\\
+0.25 & 13.7\,\% & \sci{1.3}{-2} & $\approx0$ (max \sci{7.6}{-4})\\
+0.5 & 5.1\,\% & \sci{1.7}{-2} & $\approx0$ (max \sci{3.3}{-4})\\
+1 & 2.5\,\% & \sci{2.1}{-2} & $\approx0$ (max \sci{1.8}{-4})\\
+2 & 0.6\,\% & \sci{1.4}{-2} & $\approx0$ (max \sci{2.2}{-4})\\
+4 & 0.0\,\% & \sci{6.7}{-3} & $\approx0$\\\bottomrule
+\end{tabular}
+\end{table}
+At $\lambda=0$ the gaps vanish, as Tsirelson's theorem predicts, which is also a
+check of the implementation. Any marginal term breaks level-1 exactness at once
+(a gap of 1--2\,\% of the range), while the violation fraction falls
+monotonically to zero. Level $1{+}AB$ agrees with level 2 to within the FP32
+noise floor; resolving the remaining gaps needs FP64 re-solves of the candidate
+instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
+3322) for instances still undecided after level 2.
+
+%======================================================================
+\section{Limitations and threats to validity}
+%======================================================================
+\begin{itemize}
+\item \textbf{Limited GPU data.} Only the T4 so far; tensor-core GPUs (A100,
+  H100) are needed for the TF32/FP16 claims. Laptop timings are for regression
+  tracking only.
+\item \textbf{Single-core \texttt{eigh} baselines} before sharding; MOSEK was
+  limited to 1 thread. A fair comparison gives both the same cores.
+\item \textbf{Embarrassingly parallel workload.} Running MOSEK on many cores is
+  a valid baseline. Our claim must be efficiency on the \emph{same} hardware:
+  bounds per second, per joule and per dollar.
+\item \textbf{$\lambda_{\max}$ error term} is a backward-error bound, not
+  interval arithmetic (VSDP-style verification~\cite{jansson2008} would make
+  it fully rigorous).
+\item \textbf{Several tables are not in the run log} (exploratory scripts);
+  they will be re-run through the logged harness before publication.
+\item \textbf{Novelty claims} rest on a literature review still in progress.
+\end{itemize}
+
+%======================================================================
+\section{Next steps}
+%======================================================================
+\begin{enumerate}
+\item GPU sweep (\texttt{bench.sweep --preset quick}) on T4 (in progress on
+  Kaggle and Modal), then V100, A100 and H100: throughput, J/bound, FP32 vs.\
+  FP64, \texttt{eigh} vs.\ polynomial vs.\ TF32 vs.\ FP16 warm start.
+\item Compaction of finished instances, and an \texttt{eigh} fallback for
+  instances that stall with the polynomial filter.
+\item Census: a final FP64 stage, the $\lambda$ family, and a full $\lambda$
+  sweep at scale.
+\item Batched certification (currently about 30\,\% of time on easy cases).
+\end{enumerate}
+
+\appendix
+\section{Reproduction}
+\begin{verbatim}
+python -m batchnpa.bench.compare --batch 50 --log --label mosek-check
+python -m batchnpa.bench.run --family i3322 --level 1+AB --batch 256 --repeats 5 --log
+python -m batchnpa.bench.sweep --preset quick --devices all --log --label <tag>
+python -m batchnpa.bench.census --scenario 3322 --n 4096 --cpu-devices auto \
+       --devices all --log --label <tag>
+modal run bench_remote/modal_app.py --gpu T4 --preset quick
+\end{verbatim}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+\end{document}

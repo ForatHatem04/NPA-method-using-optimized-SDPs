@@ -1,0 +1,11 @@
+name: batchnpa
+channels: [conda-forge]
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - pytest
+  - pip
+  - pip:
+      - "jax"            # CPU; on a CUDA machine use "jax[cuda12]"
+      - -e .

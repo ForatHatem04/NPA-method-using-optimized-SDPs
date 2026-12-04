@@ -4,10 +4,10 @@ import jax
 import numpy as np
 import pytest
 
-from batchnpa.bench import run
-from batchnpa.certificate import certify, dual_feasible
-from batchnpa.reference import reference_value
-from batchnpa.solver import CHSH, make_batch, project_affine, project_psd, solve
+from batchnpa.pilot.bench import run
+from batchnpa.pilot.certificate import certify, dual_feasible
+from batchnpa.pilot.reference import reference_value
+from batchnpa.pilot.solver import CHSH, make_batch, project_affine, project_psd, solve
 
 
 def test_projections():
