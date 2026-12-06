@@ -464,8 +464,8 @@ census tolerance $\delta\approx10^{-4}$; the FP16 warm start gave no gain.
 
 \begin{table}[t]\centering\small
 \caption{T4 (Kaggle), certified bounds/s at $B=4096$, tol $10^{-5}$. Source:
-Kaggle run log (192 configs, notebook commit \texttt{4ee1c92}), not yet merged
-into \texttt{docs/runs/}. The polynomial column is not directly comparable to
+run log, label \texttt{kaggle-quick} (192 configs, sweep \texttt{ca7c43c5db2c},
+commit \texttt{d1add46}). The polynomial column is not directly comparable to
 \texttt{eigh}: see text.}
 \label{tab:kaggle}
 \begin{tabular}{lrrrrr}\toprule
@@ -484,10 +484,11 @@ evicted at $B=4096$); the \texttt{eigh} runs ran their stragglers to 20\,000
 iterations. Per iteration the polynomial is \emph{slower} for $n\ge16$
 (e.g.\ 1.57 vs.\ 0.67\,ms on I3322 $1{+}AB$; 5.23 vs.\ 3.25\,ms on I3322 L2), so
 its end-to-end wins come from eviction. (ii)~Its bounds are looser: median
-certified excess \sci{1.1}{-4} vs.\ \sci{7.8}{-6} on CHSH and
-\sci{5.8}{-4} vs.\ \sci{3.9}{-4} on I3322 L2. (iii)~At tol $10^{-5}$, FP32
-\texttt{eigh} leaves 0.2--0.3\,\% of I3322 L2 instances unconverged, while FP64
-converges all of them. A fair comparison applies the same eviction path to
+certified excess at $B=4096$ (compaction) is \sci{1.1}{-4} vs.\ \sci{7.5}{-6}
+on CHSH and \sci{5.8}{-4} vs.\ \sci{3.9}{-4} on I3322 L2. (iii)~At tol
+$10^{-5}$ and $B\ge1024$, FP32 leaves 0.1--0.3\,\% (\texttt{eigh}) and
+0.07--0.12\,\% (polynomial) of I3322 L2 instances unconverged after 20\,000
+iterations, while FP64 \texttt{eigh} converges all of them. A fair comparison applies the same eviction path to
 both projections and compares at equal certified excess.
 
 \subsection{Census: first results}\label{sec:census}

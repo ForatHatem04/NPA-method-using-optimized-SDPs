@@ -7,11 +7,14 @@ File names are `<date>_<label>.jsonl` (date of the first run, UTC).
   records in [`docs/runs/runs.jsonl`](../../docs/runs/runs.jsonl), split by label. The
   combined log is still the master copy: the benchmark tools append to it, and
   `modal run bench_remote/modal_app.py::fetch` adds Modal results to it. This
-  folder is a snapshot as of 2026-12-06 and does not update itself.
-- `t4/2026-11-30_kaggle-t4-quick.console.jsonl` is the Kaggle T4 sweep,
-  recovered from the notebook's console output with `batchnpa.bench.parse_console`
-  (its `runs.jsonl` was never downloaded). It has only the fields printed per
-  configuration: no settings, environment, memory or certified-excess data.
+  folder is a snapshot as of 2026-12-06 (798 records) and does not update itself.
+- `t4/2026-11-30_kaggle-quick.jsonl` is the Kaggle T4 sweep: the notebook's
+  full run log (label `kaggle-quick`), downloaded from Kaggle on 2026-12-06 and
+  merged into the master log. Use this one.
+- `t4/2026-11-30_kaggle-t4-quick.console.jsonl` is the same sweep recovered
+  earlier from the notebook's console output, before the log was found. It
+  matches the full log, except that `converged_fraction` is rounded to two
+  decimals. Kept for provenance only.
 - `raw-modal/` holds the plain per-configuration files fetched from the Modal
   Volume `batchnpa-results` (one file per Modal job).
 - The CPU pilot results are one level up, in `benchmarks/cpu-pilot*.json*`.
@@ -43,7 +46,8 @@ or an unpushed branch).
 | T4 | `t4/2026-11-30_modal-t4-fixes.jsonl` | 48 | 48 | Modal T4 | `441f966` | run log |
 | T4 | `t4/2026-11-30_stress-t4-stress.jsonl` | 72 | 72 | Modal T4 | `5ebb55f` | run log |
 | T4 | `t4/2026-11-30_fusedcheck-t4-stress.jsonl` | 18 | 18 | Modal T4 | `99d9462` | run log |
-| T4 | `t4/2026-11-30_kaggle-t4-quick.console.jsonl` | 192 | 192 | Kaggle T4 (1 of 2 used) | `d1add46` | console output |
+| T4 | `t4/2026-11-30_kaggle-quick.jsonl` | 192 | 192 | Kaggle T4 (1 of 2 used) | `d1add46` | run log |
+| T4 | `t4/2026-11-30_kaggle-t4-quick.console.jsonl` | 192 | 192 | Kaggle T4 (1 of 2 used) | `d1add46` | console output (superseded) |
 | L4 | `l4/2026-11-30_fusedcheck-l4-stress.jsonl` | 36 | 36 | Modal L4 | `d1add46` | run log |
 | L4 | `l4/2026-12-02_sweep-l4-quick.jsonl` | 102 | 102 | Modal L4 | `804468e` | run log |
 | L4 | `l4/2026-12-02_fixcheck-l4-quick.jsonl` | 4 | 4 | Modal L4 | `029c069`† | run log |

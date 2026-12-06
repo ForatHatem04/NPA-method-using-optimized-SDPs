@@ -601,11 +601,15 @@ GEMMs and eigh are cuBLAS/cuSOLVER custom calls it does not count (XLA/analytic
 
 ### 2026-12-02 · First notebook run (Kaggle T4, `quick`, 192 configs, commit `d1add46`) and L4 fused check
 
-**Data.** The Kaggle `runs.jsonl` was never downloaded; the per-configuration
-console lines were recovered from the notebook output with
-`python -m batchnpa.bench.parse_console` into
-[`runs/kaggle-t4-quick.console.jsonl`](runs/kaggle-t4-quick.console.jsonl)
-(sweep `ca7c43c5db2c`; printed fields only, `"source": "console"`). The
+**Data.** The full Kaggle `runs.jsonl` (192 records, label `kaggle-quick`,
+sweep `ca7c43c5db2c`) was recovered on 2026-12-06 and merged into
+`docs/runs/runs.jsonl`; a copy is in
+`benchmarks/runs/t4/2026-11-30_kaggle-quick.jsonl`. It agrees with the
+console lines recovered earlier with `python -m batchnpa.bench.parse_console`
+([`runs/kaggle-t4-quick.console.jsonl`](runs/kaggle-t4-quick.console.jsonl)),
+except that the console rounded `converged_fraction` to two decimals: on
+I3322 L2 FP32, eigh leaves 0.10–0.27 % and the polynomial 0.07–0.12 % of
+instances unconverged at 20 000 iterations (console: 1.0). The
 machine had two T4s but only `cuda:0` was used (`--devices` defaulted to 1).
 The notebook now passes `--devices all` when there are several GPUs and
 writes the log straight to `/kaggle/working`. L4 rows:
