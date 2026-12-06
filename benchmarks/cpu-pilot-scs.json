@@ -1,0 +1,9 @@
+{
+  "reference": "SCS",
+  "cvxpy": "1.9.4",
+  "instances": 64,
+  "comparison_tolerance": 2e-06,
+  "max_distance_outside_interval": 2.080653560554424e-08,
+  "max_abs_admm_reference_difference": 1.7246548875693435e-05,
+  "passed": true
+}

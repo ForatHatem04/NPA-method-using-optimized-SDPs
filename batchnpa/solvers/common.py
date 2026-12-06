@@ -50,7 +50,8 @@ class ADMMSettings:
     # Compaction (JAX backend): run with this many device slots; every check_every
     # iterations, finished instances leave and queued ones take their slots once at
     # least refill_frac of the slots are free. None = whole batch at once (masking).
-    slots: int | None = None
+    # "auto" = choose from the batch size and n (see auto_slots).
+    slots: int | str | None = None
     refill_frac: float = 0.1
     # Polynomial projections only: an instance is finished by an eigh solver, from its
     # current state, when it STALLS (max(r, s) has not fallen by stall_factor within the
@@ -60,6 +61,40 @@ class ADMMSettings:
     stall_window: int = 1000
     stall_factor: float = 0.5
     stall_min_iters: int = 1000
+    # Tail re-packing (JAX): once the queue is empty and at most repack_frac of the
+    # slots are still active, the remaining instances continue (with their state) in a
+    # smaller batch (next power of two >= their count, at least repack_min_slots).
+    repack: bool = True
+    repack_frac: float = 0.25
+    repack_min_slots: int = 64
+    # Early stop on the certified bound (JAX): every cert_every iterations the active
+    # instances are certified on CPU threads (overlapped with the device). An instance
+    # stops when its certified bound is <= its target (solve(target=...), e.g. the
+    # census threshold L + delta): rigorous, the bound proves what is needed.
+    # cert_gap is a HEURISTIC: stop when bound - <C, X> <= cert_gap while the primal
+    # residual is <= cert_max_r. <C, X> is not a lower bound (X is not PSD yet) and
+    # overshoots, so the true gap can exceed cert_gap (I3322, 64 instances, FP64:
+    # cert_gap 1e-2 with cert_max_r 1e-4 gave a true gap <= 3.4e-3 at level 1+AB but
+    # up to 3.9e-2 at level 2). Bounds are always valid; only their tightness is not
+    # guaranteed. None disables the check.
+    cert_every: int | None = None
+    cert_gap: float | None = None
+    cert_max_r: float = 1e-4
+
+
+# Batch-mode heuristic from the first T4 sweep (Kaggle, 2026-12): compaction costs
+# more than it saves for small batches or tiny matrices (CHSH n = 5 converges almost
+# uniformly), and wins 2-3x for B >= 256 at n >= 16.
+AUTO_COMPACT_MIN_BATCH = 256
+AUTO_COMPACT_MIN_N = 16
+AUTO_COMPACT_DIV = 4
+
+
+def auto_slots(B: int, n: int) -> int | None:
+    """Slot count for settings.slots == "auto": None (masking) or B / AUTO_COMPACT_DIV."""
+    if B >= AUTO_COMPACT_MIN_BATCH and n >= AUTO_COMPACT_MIN_N:
+        return max(1, B // AUTO_COMPACT_DIV)
+    return None
 
 
 @dataclass
@@ -77,6 +112,7 @@ class ADMMResult:
     solve_time: float = 0.0     # seconds, excluding compilation
     compile_time: float = 0.0   # seconds, reported separately
     meta: dict = field(default_factory=dict)
+    stopped_early: np.ndarray | None = None  # (B,) bool: stopped by the certified-bound check
 
     @property
     def dual_matrix(self) -> np.ndarray:

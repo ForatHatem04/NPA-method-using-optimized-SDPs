@@ -15,7 +15,14 @@ median solve time, certification time, certified bounds/s, GPU energy per bound
 memory is recorded as such and larger batches for that case are skipped.
 
 Batch modes: "mask" runs all B instances in B slots (finished ones frozen);
-"compact" runs them through B/compact_div slots, refilling freed slots.
+"compact" runs them through B/compact_div slots, refilling freed slots, with tail
+re-packing; "compact-norepack" is compaction without re-packing (to isolate it);
+"auto" picks mask or compact from B and n (solvers.common.auto_slots).
+
+Early stop on the certified bound (--cert-every N): with --cert-target-rel D an
+instance stops once its certified bound is <= L + D * (L - L_min), the census
+settle rule (rigorous; L = local bound); with --cert-gap G, once the bound is
+within G of the primal estimate (heuristic, see ADMMSettings.cert_gap).
 
 Restartable: with --out FILE --resume, every finished configuration is appended
 to FILE immediately and configurations already in FILE are skipped, so rerunning
@@ -51,6 +58,11 @@ PRESETS = {
                    batches="64,256,1024", dtypes="float32", repeats=3,
                    projections="eigh,poly-single,poly-single-tf32,screen16,poly-fused,screen16-fused",
                    modes="mask", fixed_iters=200),
+    # The slow tail: what tail re-packing, the auto mode and the certified-bound early
+    # stop (run once more with --cert-every 500 --cert-target-rel 1e-4) buy end to end.
+    "tail": dict(cases="i3322:1+AB,cglmp3:1+AB,i3322:2",
+                 batches="1024,4096", dtypes="float32", repeats=3,
+                 projections="eigh,poly-single", modes="mask,compact-norepack,compact,auto"),
     # full grid for the paper/poster
     "full": dict(cases="chsh:1,chsh:2,i3322:1,i3322:1+AB,i3322:2,cglmp3:1,cglmp3:1+AB,cglmp3:2",
                  batches="16,64,256,1024,4096,16384", dtypes="float32,float64", repeats=5,
@@ -86,6 +98,12 @@ def _peak_mem(dev):
         return None
 
 
+def _fmed(a):
+    a = np.asarray(a, dtype=np.float64)
+    a = a[np.isfinite(a)]
+    return float(np.median(a)) if a.size else None
+
+
 def config_key(row) -> tuple:
     return (row["case"], row["level"], int(row["batch"]), row["dtype"], row["projection"], row["mode"])
 
@@ -113,12 +131,28 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
     if key not in ms_cache:
         ms_cache[key] = build_moment_structure(sc, level)
     ms = ms_cache[key]
-    C, off = objective_matrices(ms, random_batch(sc, B, seed_base=args.seed))
+    cg = random_batch(sc, B, seed_base=args.seed)
+    C, off = objective_matrices(ms, cg)
+    target = None
+    if args.cert_every and args.cert_target_rel is not None:
+        from ..builder import deterministic_points
+        vals = cg @ deterministic_points(sc).T
+        L, Lmin = vals.max(1), vals.min(1)
+        target = L + args.cert_target_rel * (L - Lmin)
     kw = {"max_iter": args.max_iter, **PROJECTIONS[proj]}
     if args.fixed_iters:  # per-iteration timing: never converge, no fallback, same count for all
         kw.update(max_iter=args.fixed_iters, fallback_after=None)
-    if mode == "compact":
+    if mode.startswith("compact"):
         kw["slots"] = max(1, B // args.compact_div)
+    elif mode == "auto":
+        kw["slots"] = "auto"
+    # "mask" = pure masking; "compact" = compaction + tail re-packing; "compact-norepack"
+    # isolates the re-packing effect
+    kw["repack"] = mode in ("compact", "auto")
+    if args.cert_every and not args.fixed_iters:
+        kw.update(cert_every=args.cert_every, cert_gap=args.cert_gap)
+        if args.cert_target_rel is not None:
+            kw["cert_gap"] = None  # the rigorous rule alone
     st = ADMMSettings(tol=0.0 if args.fixed_iters else tol_for(args, dtype),
                       check_every=args.check_every, **kw)
     skey = (name, level, dtype, proj, mode, B)
@@ -137,9 +171,9 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
                 import os
                 tdir = os.path.join(args.profile, f"{name}_{level}_{dtype}_{proj}_{mode}_B{B}")
                 with jax.profiler.trace(tdir):
-                    res = solver.solve(C, off)
+                    res = solver.solve(C, off, target=target)
             else:
-                res = solver.solve(C, off)
+                res = solver.solve(C, off, target=target)
             times.append(res.solve_time)
     if e_all.joules is not None:
         energy = e_all.joules / args.repeats
@@ -147,7 +181,7 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
     t0 = time.perf_counter()
     cert = certify_batch(ms, C, off, res.dual_matrix, workers=args.workers)
     cert_s = time.perf_counter() - t0
-    _, _, pipe = solver.solve_certify(C, off, workers=args.workers)  # overlapped end to end
+    _, _, pipe = solver.solve_certify(C, off, workers=args.workers, target=target)  # overlapped end to end
     cost = solver.cost(B) or {}
 
     solve_med = float(np.median(times))
@@ -155,6 +189,9 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
         "case": name, "level": ms.level, "n": ms.n, "groups": ms.G, "batch": B, "dtype": dtype,
         "projection": proj, "mode": mode, "slots": res.meta.get("slots"),
         "refills": res.meta.get("refills"), "evicted": res.meta.get("evicted"),
+        "repacks": res.meta.get("repacks"), "cert_stopped": res.meta.get("cert_stopped"),
+        "nonfinite": res.meta.get("nonfinite"), "cert_failed": int((~cert["ok"]).sum()),
+        "settled_fraction": (float(np.mean(cert["bound"] <= target)) if target is not None else None),
         "fused_active": res.meta.get("fused_active"),
         "rescue_s": res.meta.get("rescue_s"), "admm": dataclasses.asdict(st),
         "device": str(jax.devices()[0].device_kind),
@@ -183,8 +220,9 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
         "iters_median": float(np.median(res.iters)),
         "iters_p90": float(np.percentile(res.iters, 90)),
         "iters_max": int(res.iters.max()),
-        "certified_excess_median": float(np.median(cert["bound"] - res.primal_value)),
-        "bound_median": float(np.median(cert["bound"])),
+        # medians over certified instances (a non-finite dual gives bound = +inf, ok = False)
+        "certified_excess_median": _fmed(cert["bound"] - res.primal_value),
+        "bound_median": _fmed(cert["bound"]),
     }
 
 
@@ -200,7 +238,15 @@ def main(argv=None, on_row=None):
     p.add_argument("--repeats", type=int, default=None)
     p.add_argument("--projections", default=None,
                    help=f"comma list from {sorted(PROJECTIONS)} (default from preset)")
-    p.add_argument("--modes", default=None, help="mask,compact (default from preset)")
+    p.add_argument("--modes", default=None,
+                   help="mask,compact,compact-norepack,auto (default from preset)")
+    p.add_argument("--cert-every", type=int, default=None,
+                   help="certified-bound early stop: check every N iterations (default off)")
+    p.add_argument("--cert-target-rel", type=float, default=None,
+                   help="with --cert-every: stop when bound <= L + this * (L - L_min) (census rule)")
+    p.add_argument("--cert-gap", type=float, default=1e-3,
+                   help="with --cert-every: heuristic stop when certified bound - primal <= this "
+                        "(see ADMMSettings.cert_gap; bounds stay valid, tightness is not guaranteed)")
     p.add_argument("--compact-div", type=int, default=4, help="compact mode: slots = B / this")
     p.add_argument("--out", default=None, help="append each finished configuration to this JSONL file")
     p.add_argument("--resume", action="store_true", help="skip configurations already in --out")
@@ -303,7 +349,9 @@ def main(argv=None, on_row=None):
                       f"bounds/s={row['certified_bounds_per_s']:10.1f} "
                       f"J/bound={row['gpu_joules_per_bound'] if row['gpu_joules_per_bound'] is not None else float('nan'):.3g} "
                       f"it={row['iters_median']:.0f}/{row['iters_max']} conv={row['converged_fraction']:.2f} "
-                      f"refills={row['refills']} evicted={row['evicted']}",
+                      f"refills={row['refills']} evicted={row['evicted']} repacks={row['repacks']} "
+                      f"cstop={row['cert_stopped']} nonfinite={row['nonfinite']} "
+                      f"certfail={row['cert_failed']}",
                       flush=True)
 
     if args.log is not None:

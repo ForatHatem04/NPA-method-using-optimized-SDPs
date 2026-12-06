@@ -23,6 +23,12 @@ floating-point step:
   * sums: each length-m sum has error <= m eps sum|terms|; we bound with
     m = n^2.
 
+Robustness: an instance whose dual matrix is not finite (e.g. a diverged
+low-precision iterate) gets bound = +inf (trivially valid, never "settles"
+anything) and ok = False. If LAPACK's eigvalsh fails to converge on a finite
+matrix, lambda_max is replaced by the Gershgorin bound max_i sum_j |Y_ij|
+(inflated by n eps for rounding), which is a valid, looser upper bound.
+
 The result upper-bounds the quantum value of the Bell expression.  (It is a
 backward-error bound, not interval arithmetic; see README for the caveat.)
 """
@@ -71,8 +77,11 @@ def certify_instance(ms: MomentStructure, C: np.ndarray, offset: float,
     dual_value = float(offset + np.sum(ms.fixed_vals[~free] * r[~free]))
     eq_residual = float(np.sum(np.abs(r[free])))
 
-    lam = float(np.linalg.eigvalsh(Y)[-1])
-    lam_ub = lam + EIG_SAFETY * n * EPS * float(np.linalg.norm(Y, "fro"))
+    if not (np.isfinite(Y).all() and np.isfinite(C).all()):
+        return Certificate(bound=np.inf, dual_value=np.nan, lam_max=np.nan,
+                           eq_residual=np.nan, correction=np.inf)
+    lam, lam_ub = _lam_max_ub(Y[None])
+    lam, lam_ub = float(lam[0]), float(lam_ub[0])
     trace_term = n * max(0.0, lam_ub)
 
     # Rounding in the group sums and in assembling the bound itself.
@@ -84,9 +93,56 @@ def certify_instance(ms: MomentStructure, C: np.ndarray, offset: float,
                        eq_residual=eq_residual, correction=bound - dual_value)
 
 
+def _gershgorin_ub(Y: np.ndarray) -> np.ndarray:
+    """Rigorous upper bound on lambda_max of each symmetric (B, n, n) Y."""
+    n = Y.shape[-1]
+    return np.abs(Y).sum(axis=-1).max(axis=-1) * (1 + 2 * n * EPS)
+
+
+def _lam_max_ub(Y: np.ndarray):
+    """(computed lambda_max, rigorous upper bound) for each finite symmetric (B, n, n) Y.
+
+    Batched LAPACK first; if it fails, per instance, with the Gershgorin bound for any
+    instance LAPACK cannot handle."""
+    n = Y.shape[-1]
+    fro = np.sqrt((Y * Y).sum(axis=(-2, -1)))
+    try:
+        lam = np.linalg.eigvalsh(Y)[:, -1]
+        return lam, lam + EIG_SAFETY * n * EPS * fro
+    except np.linalg.LinAlgError:
+        pass
+    lam = np.empty(Y.shape[0])
+    ub = np.empty(Y.shape[0])
+    for i in range(Y.shape[0]):
+        try:
+            lam[i] = np.linalg.eigvalsh(Y[i])[-1]
+            ub[i] = lam[i] + EIG_SAFETY * n * EPS * fro[i]
+        except np.linalg.LinAlgError:
+            ub[i] = _gershgorin_ub(Y[i:i + 1])[0]
+            lam[i] = ub[i]
+    return lam, ub
+
+
 def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray) -> dict:
-    """Vectorized certify_instance over a chunk (identical bound formula)."""
+    """Vectorized certify_instance over a chunk (identical bound formula).
+
+    Non-finite instances get bound = +inf and ok = False (see module docstring)."""
     B, n = C.shape[0], ms.n
+    Y0 = np.asarray(Y0, dtype=np.float64)
+    C = np.asarray(C, dtype=np.float64)
+    good = np.isfinite(Y0).all(axis=(-2, -1)) & np.isfinite(C).all(axis=(-2, -1))
+    if not good.all():
+        offset = np.asarray(offset, dtype=np.float64)
+        res = {k: np.full(B, np.nan) for k in ("bound", "dual_value", "lam_max", "eq_residual",
+                                                 "correction")}
+        res["bound"][:] = np.inf
+        res["correction"][:] = np.inf
+        res["ok"] = good.copy()
+        if good.any():
+            sub = _certify_chunk(ms, C[good], offset[good], Y0[good])
+            for k in res:
+                res[k][good] = sub[k]
+        return res
     G = ms.G
     flat = ms.cls.ravel()
     # Group sums for every instance in one linear-time bincount.
@@ -96,7 +152,6 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     free = ~ms.fixed_mask
 
     Cf = np.asarray(C, dtype=np.float64).reshape(B, n * n)
-    Y0 = np.asarray(Y0, dtype=np.float64)
     Y0 = 0.5 * (Y0 + np.swapaxes(Y0, -1, -2))
     Yf = Y0.reshape(B, n * n)
     shift = np.where(free, gsum(Cf) / cnt - gsum(Yf) / cnt, 0.0)   # (B, G)
@@ -108,8 +163,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     dual_value = np.asarray(offset, dtype=np.float64) + r[:, ~free] @ ms.fixed_vals[~free]
     eq_residual = np.abs(r[:, free]).sum(axis=1)
     Y = Yf.reshape(B, n, n)
-    lam = np.linalg.eigvalsh(Y)[:, -1]
-    lam_ub = lam + EIG_SAFETY * n * EPS * np.sqrt((Yf * Yf).sum(axis=1))
+    lam, lam_ub = _lam_max_ub(Y)
     trace_term = n * np.maximum(0.0, lam_ub)
     sum_slack = (n * n) * EPS * absD_total
     total = dual_value + eq_residual + trace_term + sum_slack
@@ -117,7 +171,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
                              + np.abs(offset))
     bound = total + final_slack
     return {"bound": bound, "dual_value": dual_value, "lam_max": lam,
-            "eq_residual": eq_residual, "correction": bound - dual_value}
+            "eq_residual": eq_residual, "correction": bound - dual_value, "ok": np.ones(B, bool)}
 
 
 def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.ndarray,
@@ -125,7 +179,8 @@ def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.
     """Certify a batch: vectorized over instances, chunks spread over threads
     (NumPy's batched eigvalsh releases the GIL).
 
-    Returns a dict of (B,) arrays: bound, dual_value, lam_max, eq_residual, correction.
+    Returns a dict of (B,) arrays: bound, dual_value, lam_max, eq_residual, correction,
+    ok (False where the dual matrix was not finite; bound = +inf there).
     """
     B = C.shape[0]
     offset = np.asarray(offset, dtype=np.float64)
