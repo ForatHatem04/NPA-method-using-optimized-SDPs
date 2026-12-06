@@ -25,10 +25,18 @@ __pycache__/
 .venv*/
 .ipynb_checkpoints/
 .pytest_cache/
+.coverage
+coverage.xml
+coverage.json
+htmlcov/
+.mypy_cache/
 build/
 dist/
 results/
 *.h5
+
+# Benchmark / run artifacts (docs/runs/*.jsonl are tracked on purpose)
+bench_results/
 
 # Solver licenses — never commit
 mosek.lic
