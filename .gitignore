@@ -17,11 +17,30 @@ bin-release/
 # should NOT be excluded as they contain compiler settings and other important
 # information for Eclipse / Flash Builder.
 
-# Python development environments and build output
-.venv*/
+# Python
 __pycache__/
+*.py[cod]
 *.egg-info/
+.venv/
+.venv*/
+.ipynb_checkpoints/
 .pytest_cache/
 build/
 dist/
-.ipynb_checkpoints/
+results/
+*.h5
+
+# Solver licenses — never commit
+mosek.lic
+*.lic
+
+# LaTeX build files
+docs/paper/*.aux
+docs/paper/*.bbl
+docs/paper/*.blg
+docs/paper/*.log
+docs/paper/*.out
+docs/paper/*.toc
+docs/paper/*.fls
+docs/paper/*.fdb_latexmk
+docs/paper/*.pdf
