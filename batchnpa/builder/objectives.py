@@ -182,6 +182,8 @@ def full_to_cg_batch(sc: Scenario, c: np.ndarray) -> np.ndarray:
     """
     c = np.asarray(c, dtype=np.float64)
     M = full_to_cg_matrix(sc).T  # (oa*ob*ia*ib, n_cg)
+    if c.shape[0] == 0:
+        return np.zeros((0, sc.n_cg))
     return np.stack([row.reshape(-1) @ M for row in c])
 
 
