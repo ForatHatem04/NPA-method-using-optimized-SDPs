@@ -696,6 +696,49 @@ here. No non-finite instances, no certification failures. GPU numbers pending:
 `modal run --detach bench_remote/modal_app.py::main --gpu T4,L4 --preset tail`
 and again with `--extra "--cert-every 500 --cert-target-rel 1e-4" --label certstop`.
 
+### 2026-12-06 · Same-hardware CPU baseline; eviction parity; interior-point tail rescue
+
+**CPU baseline** (`bench/cpu_baseline.py`, Modal `::cpu`, commit `2e343d2`): MOSEK in
+one single-threaded process per core (model built once, objective swapped) vs
+BatchNPA on the same cores and instances, B = 1024 (MOSEK on the first 512), FP32,
+tol 1e-5, 0 violations everywhere. Labels `cpu-baseline-modal-cpu8/16`.
+
+| case | BatchNPA 8 / 16 cores | MOSEK 8 / 16 cores |
+|---|---|---|
+| CHSH L1 | 1079 / 725 | 1244 / 2637 |
+| I3322 1+AB | 38.6 / 38.7 | 277 / 567 |
+| CGLMP₃ 1+AB | 26.4 / 30.8 | 103 / 240 |
+| I3322 L2 | 5.4 / 5.6 | 88 / 183 |
+
+- MOSEK scales linearly with cores; BatchNPA did not scale at all.
+- The old `bench.compare` MOSEK timings (single thread, CVXPY model rebuilt per
+  instance: 15/s on I3322 1+AB) mostly measured CVXPY overhead; not a baseline.
+
+**Why BatchNPA did not scale: the tail.** Fixed 500 iterations scale with cores
+(65 → 297 bounds/s, 1 → 4 laptop cores), but iterations per instance are p50 500,
+p90 1650, p99 3400, max 7250 (I3322 1+AB), and the last few instances run on a
+nearly empty batch whatever the core count (~70 % of wall time). Larger batches
+do not help (B = 8192 contains a 19 700-iteration instance); single-threaded XLA
+devices are slower.
+
+**Fixes.**
+- *Eviction parity:* stall/iteration-cap eviction now applies to every projection,
+  eigh included (`fallback_after`, default 10 000). For eigh the eigh rescue
+  continues from the same state, so iterates are unchanged (tested); only the
+  scheduling changes. Removes the Kaggle confound (poly evicted, eigh did not).
+- *Interior-point tail rescue* (`ADMMSettings.rescue = "MOSEK" | "CLARABEL" | "SCS"`):
+  evicted instances go at once to a pool of single-threaded worker processes and
+  are solved while the batch continues. Their dual (Y = −S, S the PSD multiplier)
+  goes through the same FP64 certificate: excess 1e-9 to 2e-7 over the optimum,
+  far tighter than ADMM's ~1e-4.
+
+Laptop (i7-1165G7, 4 cores), I3322 1+AB, B = 1024: solve 8.4 s → 7.1 s (evict
+after 1000 → MOSEK, 210 instances) → 6.6 s (after 500, 467 instances); the ideal
+with no tail (every instance 500 iterations) is 4.7 s. Against MOSEK on the same 4
+cores: 1.04–1.14× (I3322 and CGLMP₃ 1+AB), median excess 2.6e-4 → 8e-5. The tail is
+gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
+≈ 1.3–1.5×). The speed case stays on the GPU.
+
 ---
 
 ## Open issues

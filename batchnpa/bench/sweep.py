@@ -140,6 +140,11 @@ def run_config(name, level, B, dtype, proj, mode, args, ms_cache, solver_cache):
         L, Lmin = vals.max(1), vals.min(1)
         target = L + args.cert_target_rel * (L - Lmin)
     kw = {"max_iter": args.max_iter, **PROJECTIONS[proj]}
+    # eviction is the same for every projection (eigh included), so eigh and poly rows
+    # are comparable; --fallback-after 0 disables it for all
+    if args.fallback_after is not None:
+        kw["fallback_after"] = args.fallback_after or None
+    kw["rescue"] = args.rescue
     if args.fixed_iters:  # per-iteration timing: never converge, no fallback, same count for all
         kw.update(max_iter=args.fixed_iters, fallback_after=None)
     if mode.startswith("compact"):
@@ -255,6 +260,11 @@ def main(argv=None, on_row=None):
     p.add_argument("--profile", default=None, metavar="DIR", help="JAX profiler trace per config")
     p.add_argument("--fixed-iters", type=int, default=None,
                    help="run exactly this many iterations (tol 0, no fallback): per-iteration timing")
+    p.add_argument("--fallback-after", type=int, default=None,
+                   help="evict instances not converged after N iterations (or stalled), for "
+                        "every projection; 0 = never; default: ADMMSettings (10000)")
+    p.add_argument("--rescue", default="eigh", choices=["eigh", "MOSEK", "CLARABEL", "SCS"],
+                   help="how evicted instances are finished (interior-point options: CPU runs)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--max-iter", type=int, default=20000)

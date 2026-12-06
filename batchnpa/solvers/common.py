@@ -53,14 +53,27 @@ class ADMMSettings:
     # "auto" = choose from the batch size and n (see auto_slots).
     slots: int | str | None = None
     refill_frac: float = 0.1
-    # Polynomial projections only: an instance is finished by an eigh solver, from its
-    # current state, when it STALLS (max(r, s) has not fallen by stall_factor within the
-    # last stall_window iterations, after at least stall_min_iters), or at the latest
-    # after fallback_after iterations. None disables the fallback.
+    # Eviction (JAX backend, every projection, so eigh and poly runs are comparable): an
+    # instance leaves the batch when it STALLS (max(r, s) has not fallen by stall_factor
+    # within the last stall_window iterations, after at least stall_min_iters), or at the
+    # latest after fallback_after iterations. It is then finished by `rescue`:
+    #   "eigh": ADMM with the eigh projection continues from the instance's current
+    #           (X, Z, U, rho, iteration count) in a small batch after the main one.
+    #           For an eigh run this changes only the scheduling, not the iterates.
+    #   "MOSEK" / "CLARABEL" / "SCS": an interior-point solve in a pool of
+    #           single-threaded worker processes (rescue_workers, default: CPU cores),
+    #           started as soon as the instance is evicted, so it overlaps the rest of
+    #           the batch. Its dual matrix goes through the same FP64 certificate.
+    #           Meant for CPU runs, where the cores are free during the slow tail;
+    #           needs CVXPY and the solver.
+    # None disables eviction.
     fallback_after: int | None = 10000
     stall_window: int = 1000
     stall_factor: float = 0.5
     stall_min_iters: int = 1000
+    rescue: str = "eigh"
+    rescue_workers: int | None = None
+    rescue_tol: float = 1e-8
     # Tail re-packing (JAX): once the queue is empty and at most repack_frac of the
     # slots are still active, the remaining instances continue (with their state) in a
     # smaller batch (next power of two >= their count, at least repack_min_slots).

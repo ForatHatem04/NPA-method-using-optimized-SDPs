@@ -33,14 +33,7 @@ CASES = [
 
 
 def ref_kwargs(solver: str, threads: int, tol: float) -> dict:
-    if solver == "MOSEK":
-        return {"mosek_params": {"MSK_IPAR_NUM_THREADS": threads,
-                                 "MSK_DPAR_INTPNT_CO_TOL_REL_GAP": tol,
-                                 "MSK_DPAR_INTPNT_CO_TOL_PFEAS": tol,
-                                 "MSK_DPAR_INTPNT_CO_TOL_DFEAS": tol}}
-    if solver == "CLARABEL":
-        return {"tol_gap_rel": tol, "tol_feas": tol, "max_threads": threads}
-    return {"eps": tol}
+    return reference.solver_kwargs(solver, threads, tol)
 
 
 def compare_case(name, sc, level, batch, seed, solver, threads, ref_tol, settings, backend, dtype):

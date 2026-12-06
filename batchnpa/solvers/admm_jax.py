@@ -16,10 +16,20 @@ Every instance carries its own iteration count, so the rho schedule
 instance. This matches the NumPy reference, where all instances start
 together.
 
-Polynomial projections can stall on rare instances (eigenvalues inside the
-filter's flat band). With ``fallback_after``, an instance not converged after
-that many iterations is frozen and later finished by an ``eigh`` solver,
-which continues from its current (X, Z, U, rho, iteration count).
+Eviction (every projection, so eigh and polynomial runs are treated alike): an
+instance that stalls, or is not converged after ``fallback_after`` iterations,
+leaves the batch and is finished by ``settings.rescue``:
+
+* ``"eigh"``: an eigh solver continues from its current (X, Z, U, rho,
+  iteration count) in a small batch after the main one. Polynomial projections
+  need this (they can stall when eigenvalues sit in the filter's flat band); for
+  an eigh run it only moves stragglers to a smaller, cheaper batch.
+* ``"MOSEK"``/``"CLARABEL"``/``"SCS"``: an interior-point solve in a pool of
+  single-threaded worker processes, submitted as soon as the instance is
+  evicted, so it overlaps the rest of the batch. On CPU this removes the slow
+  tail: an interior-point method needs a few dozen iterations whatever the
+  instance, while ADMM's slowest instances need 10-40x the median. Its dual
+  matrix is certified like any other.
 
 The structure is baked into the kernels as constants, so one ``BatchedADMM``
 is built per scenario/level and reused. Kernels are compiled ahead of time per
@@ -89,7 +99,10 @@ class BatchedADMM:
         self.fused_active = None  # for "-fused" projections: True if the Pallas kernel is used
         self._extra_compile_s = 0.0
         self._cert_ctx = None  # set by solve() while the certified-bound check is active
-        self.uses_fallback = st.psd_projection != "eigh" and st.fallback_after is not None
+        self.uses_fallback = st.fallback_after is not None
+        self.uses_ipm = self.uses_fallback and st.rescue != "eigh"
+        self._ipm_pool = None
+        self._ipm_workers = 0
         self.limit = min(st.max_iter, st.fallback_after) if self.uses_fallback else st.max_iter
 
         n, G = ms.n, ms.G
@@ -271,7 +284,9 @@ class BatchedADMM:
         jax.block_until_ready(state)
         for Pt in self._tail_sizes(P):  # smaller slot counts used by tail re-packing
             self._compile_P(Pt)
-        if self.uses_fallback:  # warm the eigh rescue solver for the likely small batch sizes
+        if self.uses_ipm:  # start the interior-point worker processes now, not in a timed solve
+            self.start_rescue_pool()
+        elif self.uses_fallback:  # warm the eigh rescue solver for the likely small batch sizes
             rescue = self._rescue_solver()
             b = 1
             while b <= min(64, B):
@@ -563,11 +578,26 @@ class BatchedADMM:
             return self.uses_fallback & ~conv & ~out["cert_stopped"][ids] & (out["evicted"][ids] | (
                 (out["iters"][ids] >= self.limit) & (self.limit < st.max_iter)))
 
+        ipm_jobs, submitted = [], np.zeros(B, bool)
+        if self.uses_ipm:
+            compile_time += self.start_rescue_pool()   # no-op once started (e.g. by warmup)
+
+        def submit_ipm(ids):
+            """Send evicted instances to the interior-point workers right away."""
+            from .reference import _pool_solve
+            ids = ids[~submitted[ids]]
+            submitted[ids] = True
+            for s0 in range(0, ids.size, 2):
+                part = ids[s0:s0 + 2]
+                ipm_jobs.append(self._ipm_pool.submit(
+                    _pool_solve, [(int(i), C_np[i], float(offset[i])) for i in part]))
+
         def hook_main(ids, out):
-            if on_final is None:
-                return
-            final = ~needs_rescue(out, ids)
-            emit(ids[final], out, ids[final])
+            resc = needs_rescue(out, ids)
+            if self.uses_ipm and resc.any():
+                submit_ipm(ids[resc])
+            if on_final is not None:
+                emit(ids[~resc], out, ids[~resc])
 
         pool = None
         if st.cert_every and (target is not None or st.cert_gap is not None):
@@ -583,10 +613,35 @@ class BatchedADMM:
             out = self._run_repacking(Cs, None, hook_main)
             conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
             evicted = np.zeros(B, bool)
-            rescue_s = 0.0
+            rescue_s, rescue_failed = 0.0, 0
             if self.uses_fallback:
                 evicted = needs_rescue(out, np.arange(B))
-                if evicted.any():
+                if evicted.any() and self.uses_ipm:
+                    submit_ipm(np.flatnonzero(evicted))      # any not yet submitted
+                    t1 = time.perf_counter()
+                    rows = [r for f in ipm_jobs for r in f.result()]
+                    rescue_s = time.perf_counter() - t1      # wait after the batch finished
+                    good = [r for r in rows if r[6] is not None and np.isfinite(r[6]).all()
+                            and r[5] is not None]
+                    bad = np.array(sorted({r[0] for r in rows} - {r[0] for r in good}), int)
+                    rescue_failed = bad.size
+                    if good:
+                        gi = np.array([r[0] for r in good])
+                        Xg = np.stack([r[5] for r in good])
+                        Yg = np.stack([r[6] for r in good])
+                        out["X"][gi] = Xg
+                        if out["Z"] is not None:
+                            out["Z"][gi] = Xg
+                        out["rho"][gi] = 1.0
+                        out["U"][gi] = Yg / scale[gi, None, None]   # dual_matrix == Yg
+                        out["r"][gi] = 0.0
+                        out["s"][gi] = 0.0
+                        if on_final is not None:
+                            on_final(gi, Yg, C_np[gi], offset[gi])
+                    if bad.size:     # solver failed: keep the ADMM state; its bound is valid
+                        emit(bad, out, bad)
+                    conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
+                elif evicted.any():
                     ev = np.flatnonzero(evicted)
                     init = {k: out[k][ev].copy() for k in ("X", "Z", "U", "rho", "iters")}
                     # diverged instances restart from scratch (their state is garbage)
@@ -637,7 +692,9 @@ class BatchedADMM:
                                 "repacks": out.get("repacks", 0),
                                 "chunks": out["chunks"],
                                 "fallback_after": self.limit if self.uses_fallback else None,
+                                "rescue": st.rescue if self.uses_fallback else None,
                                 "evicted": int(evicted.sum()), "rescue_s": rescue_s,
+                                "rescue_failed": rescue_failed,
                                 "cert_stopped": int((out["cert_stopped"] & ~conv).sum()),
                                 "nonfinite": int(nonfinite.sum()),
                                 "device": str(jax.devices()[0] if self.device is None else self.device),
@@ -694,6 +751,26 @@ class BatchedADMM:
         pool.shutdown()
         t2 = time.perf_counter()
         return res, cert, {"total_s": t2 - t0, "tail_s": t2 - t1, "jobs": len(futures)}
+
+    def start_rescue_pool(self) -> float:
+        """Start the interior-point rescue workers (settings.rescue != "eigh") if not yet
+        running. Returns the start-up seconds (0 if already running)."""
+        if not self.uses_ipm or self._ipm_pool is not None:
+            return 0.0
+        import os
+        from .reference import process_pool
+        st = self.settings
+        w = st.rescue_workers or (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                                  else (os.cpu_count() or 1))
+        self._ipm_pool, startup, _ = process_pool(self.ms, w, st.rescue, st.rescue_tol)
+        self._ipm_workers = w
+        return startup
+
+    def close(self):
+        """Shut down the interior-point rescue workers, if any."""
+        if self._ipm_pool is not None:
+            self._ipm_pool.shutdown(cancel_futures=True)
+            self._ipm_pool = None
 
     def _rescue_solver(self) -> "BatchedADMM":
         if self._rescue is None:

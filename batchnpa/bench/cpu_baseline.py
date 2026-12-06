@@ -37,10 +37,7 @@ import time
 
 import numpy as np
 
-from .compare import CASES, ref_kwargs
-
-_THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-               "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+from .compare import CASES
 
 
 def cgroup_cpus() -> float | None:
@@ -82,87 +79,19 @@ def _instances(sc, level, batch, seed):
 
 
 # ---------------------------------------------------------------- reference pool
-_W: dict = {}
-
-
-def _worker_init(sc, level, solver, kwargs):
-    """Build one parameterized problem per worker and solve it once (warm-up)."""
-    import cvxpy as cp
-    from ..builder import build_moment_structure
-
-    ms = build_moment_structure(sc, level)
-    n = ms.n
-    X = cp.Variable((n, n), symmetric=True)
-    Cp = cp.Parameter((n, n))
-    cons = [X >> 0]
-    first: dict = {}
-    for i in range(n):
-        for j in range(i, n):
-            g = int(ms.cls[i, j])
-            if ms.fixed_mask[g]:
-                cons.append(X[i, j] == ms.fixed_vals[g])
-            elif g in first:
-                cons.append(X[i, j] == X[first[g]])
-            else:
-                first[g] = (i, j)
-    prob = cp.Problem(cp.Maximize(cp.sum(cp.multiply(Cp, X))), cons)
-    _W.update(prob=prob, C=Cp, solver=solver, kwargs=kwargs)
-    Cp.value = np.eye(n)
-    prob.solve(solver=solver, **kwargs)  # compile once; later solves reuse it
-
-
-def _worker_ready(_):
-    time.sleep(0.2)  # long enough that every worker starts and initializes
-    return os.getpid()
-
-
-def _worker_solve(chunk):
-    out = []
-    prob, Cp = _W["prob"], _W["C"]
-    for idx, C, off in chunk:
-        Cp.value = C
-        t0 = time.perf_counter()
-        try:
-            v = prob.solve(solver=_W["solver"], **_W["kwargs"])
-            status = prob.status
-        except Exception as e:  # noqa: BLE001 - record and keep going
-            v, status = float("nan"), f"error: {type(e).__name__}"
-        wall = time.perf_counter() - t0
-        st = getattr(prob, "solver_stats", None)
-        solver_s = getattr(st, "solve_time", None) if st is not None else None
-        out.append((idx, float(v) + off if v is not None else float("nan"), wall,
-                    solver_s, str(status)))
-    return out
-
-
-def run_reference(sc, level, C, off, cores, solver, ref_tol, chunk):
+def run_reference(ms, C, off, cores, solver, ref_tol, chunk):
     """Solve every instance with `cores` single-threaded worker processes."""
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
+    from ..solvers.reference import _pool_solve, process_pool
 
-    kwargs = ref_kwargs(solver, 1, ref_tol)
-    saved = {k: os.environ.get(k) for k in _THREAD_ENV}
-    os.environ.update({k: "1" for k in _THREAD_ENV})  # inherited by the spawned workers
-    try:
-        t0 = time.perf_counter()
-        pool = ProcessPoolExecutor(max_workers=cores, mp_context=mp.get_context("spawn"),
-                                   initializer=_worker_init, initargs=(sc, level, solver, kwargs))
-        pids = set(pool.map(_worker_ready, range(4 * cores)))
-        startup = time.perf_counter() - t0
-        tasks = [[(i, C[i], float(off[i])) for i in range(s, min(s + chunk, len(C)))]
-                 for s in range(0, len(C), chunk)]
-        with _energy() as energy:
-            t1 = time.perf_counter()
-            rows = [r for part in pool.map(_worker_solve, tasks) for r in part]
-            wall = time.perf_counter() - t1
-        pool.shutdown()
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-    rows.sort()
+    pool, startup, seen = process_pool(ms, cores, solver, ref_tol)
+    tasks = [[(i, C[i], float(off[i])) for i in range(s, min(s + chunk, len(C)))]
+             for s in range(0, len(C), chunk)]
+    with _energy() as energy:
+        t1 = time.perf_counter()
+        rows = [r for part in pool.map(_pool_solve, tasks) for r in part]
+        wall = time.perf_counter() - t1
+    pool.shutdown()
+    rows.sort(key=lambda r: r[0])
     vals = np.array([r[1] for r in rows])
     status = [r[4] for r in rows]
     solver_s = [r[3] for r in rows if r[3] is not None]
@@ -170,7 +99,7 @@ def run_reference(sc, level, C, off, cores, solver, ref_tol, chunk):
         "values": vals,
         "ok": np.array([s == "optimal" for s in status]),
         "statuses": {s: status.count(s) for s in set(status)},
-        "wall_s": wall, "startup_s": startup, "workers_seen": len(pids),
+        "wall_s": wall, "startup_s": startup, "workers_seen": seen,
         "joules": energy.joules, "energy_method": energy.method,
         "per_instance_s_median": float(np.median([r[2] for r in rows])),
         "solver_s_median": float(np.median(solver_s)) if solver_s else None,
@@ -186,8 +115,10 @@ def run_batchnpa(ms, C, off, cores, args):
     from ..solvers.admm_jax import BatchedADMM
 
     B = C.shape[0]
+    fb = None if args.fallback_after <= 0 else args.fallback_after
     st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, check_every=args.check_every,
-                      slots=max(1, B // args.compact_div) if args.compact_div else None)
+                      slots=max(1, B // args.compact_div) if args.compact_div else None,
+                      fallback_after=fb, rescue=args.rescue, rescue_workers=cores)
     devs = jax.devices("cpu")[:cores]
     solver = BatchedADMM(ms, st, dtype=getattr(jnp, args.dtype),
                          devices=devs if len(devs) > 1 else None)
@@ -202,6 +133,7 @@ def run_batchnpa(ms, C, off, cores, args):
             solves.append(res.solve_time)
             totals.append(res.solve_time + certs[-1])
     _, _, pipe = solver.solve_certify(C, off, workers=cores)
+    solver.close()
     return {
         "bounds": cert["bound"], "cert_ok": cert["ok"], "settings": dataclasses.asdict(st),
         "n_devices": solver.ndev, "compile_s": compile_s + res.compile_time,
@@ -209,7 +141,8 @@ def run_batchnpa(ms, C, off, cores, args):
         "total_s_median": float(np.median(totals)), "pipelined_total_s": pipe["total_s"],
         "converged_fraction": float(res.converged.mean()),
         "iters_median": float(np.median(res.iters)), "iters_max": int(res.iters.max()),
-        "evicted": res.meta.get("evicted"),
+        "evicted": res.meta.get("evicted"), "rescue": res.meta.get("rescue"),
+        "rescue_s": res.meta.get("rescue_s"), "rescue_failed": res.meta.get("rescue_failed"),
         "joules_per_bound": (energy.joules / (args.repeats * B)
                              if energy.joules is not None else None),
         "energy_method": energy.method,
@@ -233,7 +166,7 @@ def run_case(spec, cores, args):
 
     ref = None
     if args.solver != "none":
-        ref = run_reference(sc, level, C[:nref], off[:nref], cores, args.solver,
+        ref = run_reference(ms, C[:nref], off[:nref], cores, args.solver,
                             args.ref_tol, args.chunk)
         ref_bps = nref / ref["wall_s"]
     npa = run_batchnpa(ms, C, off, cores, args)
@@ -295,6 +228,11 @@ def main(argv=None):
     p.add_argument("--compact-div", type=int, default=4,
                    help="compaction with batch/N slots (0 = masking)")
     p.add_argument("--repeats", type=int, default=3, help="BatchNPA repeats (median)")
+    p.add_argument("--fallback-after", type=int, default=10000,
+                   help="BatchNPA: evict instances not converged after N iterations "
+                        "(also on stall); 0 = never")
+    p.add_argument("--rescue", default="eigh", choices=["eigh", "MOSEK", "CLARABEL", "SCS"],
+                   help="BatchNPA: how evicted instances are finished (see ADMMSettings.rescue)")
     p.add_argument("--usd-per-hour", type=float, default=None,
                    help="machine price, for $ per 10^6 bounds (same machine for both)")
     p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH",

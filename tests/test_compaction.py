@@ -99,3 +99,42 @@ def test_tail_repacking_matches_masking(problem):
     assert np.allclose(mask.primal_value, rp.primal_value, atol=1e-9)
     seq = certify_batch(ms, C, off, rp.dual_matrix)["bound"]
     assert np.allclose(cert["bound"], seq, rtol=0, atol=1e-12)
+
+
+def test_eigh_eviction_changes_scheduling_only(problem):
+    """Eviction applies to eigh too (parity with the polynomial projections). The eigh
+    rescue continues from the evicted state, so the iterates must not change."""
+    ms, C, off = problem
+    base = BatchedADMM(ms, ADMMSettings(tol=1e-6, slots=8, fallback_after=None),
+                       dtype=jnp.float64).solve(C, off)
+    ev = BatchedADMM(ms, ADMMSettings(tol=1e-6, slots=8, fallback_after=200),
+                     dtype=jnp.float64).solve(C, off)
+    assert base.meta["evicted"] == 0 and ev.meta["evicted"] > 0
+    assert ev.meta["rescue"] == "eigh"
+    assert np.array_equal(base.iters, ev.iters)
+    assert np.allclose(base.primal_value, ev.primal_value, atol=1e-9)
+
+
+def test_interior_point_rescue_certifies_tail(problem):
+    """CPU tail fix: evicted instances are solved by interior-point worker processes,
+    overlapped with the batch, and their duals are certified like any other."""
+    pytest.importorskip("cvxpy")
+    pytest.importorskip("clarabel")
+    ms, C, off = problem
+    ref = BatchedADMM(ms, ADMMSettings(tol=1e-11, max_iter=100000), dtype=jnp.float64).solve(C, off)
+    st = ADMMSettings(tol=1e-6, slots=8, fallback_after=100, rescue="CLARABEL", rescue_workers=2)
+    solver = BatchedADMM(ms, st, dtype=jnp.float64)
+    try:
+        res, cert, timing = solver.solve_certify(C, off, workers=2)
+    finally:
+        solver.close()
+    assert res.meta["evicted"] > 0 and res.meta["rescue"] == "CLARABEL"
+    assert res.meta["rescue_failed"] == 0
+    assert res.converged.all()
+    seq = certify_batch(ms, C, off, res.dual_matrix)["bound"]
+    assert np.all(cert["bound"] >= ref.primal_value - 1e-6)      # never below the optimum
+    assert np.all(cert["bound"] - ref.primal_value < 1e-3)
+    assert np.all(seq >= ref.primal_value - 1e-6)
+    rescued = res.iters >= 100
+    # interior-point duals are tighter than ADMM's at tol 1e-6
+    assert np.all(cert["bound"][rescued] - ref.primal_value[rescued] < 1e-5)

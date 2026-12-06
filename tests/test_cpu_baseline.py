@@ -20,12 +20,13 @@ def test_reference_pool_and_batchnpa_agree(spec):
     name, sc, level = _case(spec)
     ms, C, off = _instances(sc, level, batch=6, seed=7)
 
-    ref = run_reference(sc, level, C, off, cores=2, solver="CLARABEL", ref_tol=1e-8, chunk=2)
+    ref = run_reference(ms, C, off, cores=2, solver="CLARABEL", ref_tol=1e-8, chunk=2)
     assert ref["workers_seen"] >= 1
     assert ref["ok"].all()
 
     args = argparse.Namespace(tol=1e-6, max_iter=20000, check_every=10, compact_div=0,
-                              dtype="float32", repeats=1)
+                              dtype="float32", repeats=1, fallback_after=10000,
+                              rescue="eigh")
     npa = run_batchnpa(ms, C, off, cores=1, args=args)
     assert npa["cert_ok"].all()
     excess = npa["bounds"] - ref["values"]
