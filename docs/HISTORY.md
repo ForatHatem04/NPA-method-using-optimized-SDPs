@@ -154,7 +154,10 @@ iterations shown as median / p90 / max) *(not in log)*
 - Regression test added for the seed-44 instance.
 
 **MOSEK comparison after the fix** (same setup as above; run `7fe7818ce74d` at
-commit `73e4187` reproduces it)
+commit `73e4187` reproduces the convergence and excess columns; its logged ADMM
+times are 3.9 / 31.6 / 4.1 / 20.1 s, and the figures in the ADMM column below
+(3.7 / 42 / 3.9 / 22 s) come from an earlier unlogged run, so laptop timing noise
+is up to ~25 %. The paper table uses the logged run.)
 
 | Case | Converged | Worst bound − MOSEK | ADMM | MOSEK |
 |---|---|---|---|---|

@@ -99,12 +99,25 @@ def _gershgorin_ub(Y: np.ndarray) -> np.ndarray:
     return np.abs(Y).sum(axis=-1).max(axis=-1) * (1 + 2 * n * EPS)
 
 
-def _lam_max_ub(Y: np.ndarray):
-    """(computed lambda_max, rigorous upper bound) for each finite symmetric (B, n, n) Y.
+def _lam_max_ub(Y: np.ndarray, rigorous: bool = False):
+    """(computed lambda_max, upper bound) for each finite symmetric (B, n, n) Y.
+
+    Default: LAPACK eigvalsh plus a backward-error allowance (see module docstring).
+    rigorous=True: use the floating-point Cholesky test of batchnpa.screen.rigor
+    (Higham Thm 10.3 / Rump 2006), which proves the bound without assuming anything
+    about LAPACK's accuracy; it costs one Cholesky per instance and is looser by
+    ~1e-9 relative. Where the test finds no bound the result is +inf (still valid).
 
     Batched LAPACK first; if it fails, per instance, with the Gershgorin bound for any
     instance LAPACK cannot handle."""
     n = Y.shape[-1]
+    if rigorous:
+        from ..screen.rigor import lam_max_upper
+        try:
+            lam = np.linalg.eigvalsh(Y)[:, -1]
+        except np.linalg.LinAlgError:
+            lam = np.full(Y.shape[0], np.nan)
+        return lam, lam_max_upper(Y)
     fro = np.sqrt((Y * Y).sum(axis=(-2, -1)))
     try:
         lam = np.linalg.eigvalsh(Y)[:, -1]
@@ -123,7 +136,8 @@ def _lam_max_ub(Y: np.ndarray):
     return lam, ub
 
 
-def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray) -> dict:
+def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray,
+                   rigorous: bool = False) -> dict:
     """Vectorized certify_instance over a chunk (identical bound formula).
 
     Non-finite instances get bound = +inf and ok = False (see module docstring)."""
@@ -139,7 +153,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
         res["correction"][:] = np.inf
         res["ok"] = good.copy()
         if good.any():
-            sub = _certify_chunk(ms, C[good], offset[good], Y0[good])
+            sub = _certify_chunk(ms, C[good], offset[good], Y0[good], rigorous)
             for k in res:
                 res[k][good] = sub[k]
         return res
@@ -163,7 +177,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     dual_value = np.asarray(offset, dtype=np.float64) + r[:, ~free] @ ms.fixed_vals[~free]
     eq_residual = np.abs(r[:, free]).sum(axis=1)
     Y = Yf.reshape(B, n, n)
-    lam, lam_ub = _lam_max_ub(Y)
+    lam, lam_ub = _lam_max_ub(Y, rigorous)
     trace_term = n * np.maximum(0.0, lam_ub)
     sum_slack = (n * n) * EPS * absD_total
     total = dual_value + eq_residual + trace_term + sum_slack
@@ -175,7 +189,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
 
 
 def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.ndarray,
-                  workers: int | None = None, chunk: int = 1024) -> dict:
+                  workers: int | None = None, chunk: int = 1024, rigorous: bool = False) -> dict:
     """Certify a batch: vectorized over instances, chunks spread over threads
     (NumPy's batched eigvalsh releases the GIL).
 
@@ -189,7 +203,7 @@ def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.
 
     def one(i):
         sl = slice(i, i + chunk)
-        return _certify_chunk(ms, C[sl], offset[sl], Y[sl])
+        return _certify_chunk(ms, C[sl], offset[sl], Y[sl], rigorous)
 
     if workers <= 1 or len(starts) == 1:
         parts = [one(i) for i in starts]
