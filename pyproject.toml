@@ -1,5 +1,4 @@
 [build-system]
-requires = ["setuptools>=64"]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
@@ -20,18 +19,11 @@ reference = ["cvxpy>=1.4", "scs>=3.2", "mosek>=10"]
 mpi = ["mpi4py>=3.1"]
 bench = ["h5py", "pyyaml", "nvidia-ml-py"]
 dev = ["pytest>=7"]
+# CHSH pilot (batchnpa.pilot): its tests and SCS reference check
+test = ["jax>=0.4.35", "pytest>=8", "cvxpy>=1.6", "scs>=3.2"]
 
 [tool.setuptools.packages.find]
 include = ["batchnpa*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-description = "Batched semidefinite bounds for Bell inequalities"
-requires-python = ">=3.11"
-dependencies = ["jax>=0.4.35", "numpy>=1.26"]
-
-[project.optional-dependencies]
-test = ["pytest>=8", "cvxpy>=1.6", "scs>=3.2"]
-
-[tool.setuptools]
-packages = ["batchnpa"]
