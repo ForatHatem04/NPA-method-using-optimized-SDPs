@@ -51,15 +51,20 @@ THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
               "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
 
 
-def solver_kwargs(solver: str, threads: int = 1, tol: float = 1e-8) -> dict:
+def solver_kwargs(solver: str, threads: int = 1, tol: float | None = 1e-8) -> dict:
+    """CVXPY keyword arguments; tol=None keeps the solver's own default tolerances."""
     if solver == "MOSEK":
-        return {"mosek_params": {"MSK_IPAR_NUM_THREADS": threads,
-                                 "MSK_DPAR_INTPNT_CO_TOL_REL_GAP": tol,
-                                 "MSK_DPAR_INTPNT_CO_TOL_PFEAS": tol,
-                                 "MSK_DPAR_INTPNT_CO_TOL_DFEAS": tol}}
+        p = {"MSK_IPAR_NUM_THREADS": threads}
+        if tol is not None:
+            p.update({"MSK_DPAR_INTPNT_CO_TOL_REL_GAP": tol, "MSK_DPAR_INTPNT_CO_TOL_PFEAS": tol,
+                      "MSK_DPAR_INTPNT_CO_TOL_DFEAS": tol})
+        return {"mosek_params": p}
     if solver == "CLARABEL":
-        return {"tol_gap_rel": tol, "tol_feas": tol, "max_threads": threads}
-    return {"eps": tol}
+        kw = {"max_threads": threads}
+        return kw if tol is None else {**kw, "tol_gap_rel": tol, "tol_feas": tol}
+    if solver == "SCS":  # SCS 3: absolute and relative tolerances
+        return {} if tol is None else {"eps_abs": tol, "eps_rel": tol}
+    return {} if tol is None else {"eps": tol}
 
 
 _W: dict = {}
