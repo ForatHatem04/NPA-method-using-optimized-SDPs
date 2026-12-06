@@ -1,0 +1,270 @@
+r"""Geometry of the level-k NPA set Q_k in correlator coordinates (binary outcomes).
+
+Instances are stored in Collins–Gisin (CG) form, c0 + c_cg . p with p the
+projector moments (pA(0|x), pB(0|y), pAB(00|xy)) in [0, 1]. For screening we use
+correlator coordinates
+
+    y = (<A_x>, <B_y>, <A_x B_y>) in [-1, 1]^m,   m = m_A + m_B + m_A m_B,
+
+with A_x = 2 P_A(0|x) - 1 (and likewise for Bob), because there the box is
+[-1, 1]^m and every relabelling of parties, inputs and outputs is a signed
+permutation of y. Coordinates are ordered [A_x for x | B_y for y | A_x B_y for
+x, y], which matches the CG layout without its constant.
+
+    pA = (1 + <A>)/2,   pB = (1 + <B>)/2,   pAB = (1 + <A> + <B> + <AB>)/4
+
+so  c0 + c_cg . p = d0 + d . y  with (d0, d) from ``cg_to_corr``.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import permutations, product
+
+import numpy as np
+
+from ..builder.moment import MomentStructure
+from ..builder.objectives import cg_words
+from ..builder.operators import Scenario
+
+U = 2.0 ** -53          # FP64 unit roundoff
+
+
+def gamma(k: int) -> float:
+    """gamma_k = k u / (1 - k u): the standard bound for a length-k dot product."""
+    return k * U / (1 - k * U)
+
+
+def _check_binary(sc: Scenario):
+    if sc.outputs_a != 2 or sc.outputs_b != 2:
+        raise ValueError("correlator screening needs binary outcomes (e.g. CHSH, I3322)")
+
+
+def dim(sc: Scenario) -> int:
+    return sc.inputs_a + sc.inputs_b + sc.inputs_a * sc.inputs_b
+
+
+# ---------------------------------------------------------------- coordinates
+def cg_to_corr(sc: Scenario, cg: np.ndarray):
+    """CG vectors (B, n_cg) -> (d0 (B,), d (B, m), err (B,)) with
+
+        |(c0 + c_cg . p) - (d0 + d . y)| <= err   for every y in [-1, 1]^m
+
+    where (d0, d) are the computed floating-point values; err bounds their
+    rounding (each coordinate is a short sum)."""
+    _check_binary(sc)
+    cg = np.atleast_2d(np.asarray(cg, dtype=np.float64))
+    ma, mb = sc.inputs_a, sc.inputs_b
+    c0 = cg[:, 0]
+    cA = cg[:, 1:1 + ma]
+    cB = cg[:, 1 + ma:1 + ma + mb]
+    cAB = cg[:, 1 + ma + mb:].reshape(-1, ma, mb)
+    d = np.concatenate([cA / 2 + cAB.sum(2) / 4,          # <A_x>
+                        cB / 2 + cAB.sum(1) / 4,          # <B_y>
+                        (cAB / 4).reshape(-1, ma * mb)], axis=1)
+    d0 = c0 + cA.sum(1) / 2 + cB.sum(1) / 2 + cAB.sum((1, 2)) / 4
+    # rounding: every computed number is a sum of at most K = 1 + ma + mb + ma*mb terms
+    # (divisions by 2 and 4 are exact), so its error is <= gamma_K * sum|terms|. Each CG
+    # coefficient enters at most 3 correlator coordinates and d0, and |y_j| <= 1, so the
+    # total is <= 4 gamma_K ||c_cg||_1; we use a factor 2 more.
+    K = 1 + ma + mb + ma * mb
+    err = 8 * gamma(K) * np.abs(cg).sum(1)
+    return d0, d, err
+
+
+def cg_moments_to_corr(sc: Scenario, p: np.ndarray) -> np.ndarray:
+    """CG moments (B, n_cg - 1) (no constant) -> correlator moments (B, m)."""
+    ma, mb = sc.inputs_a, sc.inputs_b
+    p = np.atleast_2d(p)
+    pA, pB = p[:, :ma], p[:, ma:ma + mb]
+    pAB = p[:, ma + mb:].reshape(-1, ma, mb)
+    EA, EB = 2 * pA - 1, 2 * pB - 1
+    EAB = 4 * pAB - 2 * pA[:, :, None] - 2 * pB[:, None, :] + 1
+    return np.concatenate([EA, EB, EAB.reshape(-1, ma * mb)], axis=1)
+
+
+def deterministic_corr(sc: Scenario) -> np.ndarray:
+    """(2^(mA+mB), m) exact +-1 correlator vectors of deterministic strategies."""
+    _check_binary(sc)
+    ma, mb = sc.inputs_a, sc.inputs_b
+    pts = []
+    for a in product((1.0, -1.0), repeat=ma):
+        for b in product((1.0, -1.0), repeat=mb):
+            a_, b_ = np.array(a), np.array(b)
+            pts.append(np.concatenate([a_, b_, np.outer(a_, b_).ravel()]))
+    return np.array(pts)
+
+
+# ---------------------------------------------------------------- moment extraction
+def cg_positions(ms: MomentStructure) -> np.ndarray:
+    """(n_cg - 1, 2) one matrix position (i, j) holding each CG moment."""
+    pos = []
+    for w in cg_words(ms.scenario)[1:]:
+        g = ms.group_of(w)
+        i, j = np.argwhere(ms.cls == g)[0]
+        pos.append((i, j))
+    return np.array(pos)
+
+
+def affine_feasible(ms: MomentStructure, X: np.ndarray) -> np.ndarray:
+    """(B,) bool: each X (B, n, n) is symmetric and satisfies every equality group and
+    fixed entry EXACTLY (bitwise), so it is affine-feasible as a real matrix."""
+    X = np.asarray(X, dtype=np.float64)
+    B, n = X.shape[0], ms.n
+    flat = X.reshape(B, n * n)
+    cls = ms.cls.ravel()
+    ok = np.all(X == np.swapaxes(X, 1, 2), axis=(1, 2))
+    for g in range(ms.G):
+        vals = flat[:, cls == g]
+        ok &= vals.max(1) == vals.min(1)
+        if ms.fixed_mask[g]:
+            ok &= vals[:, 0] == ms.fixed_vals[g]
+    return ok
+
+
+def corr_moments(ms: MomentStructure, X: np.ndarray) -> np.ndarray:
+    """Correlator moment vectors (B, m) read from moment matrices X (B, n, n)."""
+    pos = cg_positions(ms)
+    p = np.asarray(X, dtype=np.float64)[:, pos[:, 0], pos[:, 1]]
+    return cg_moments_to_corr(ms.scenario, p)
+
+
+# ---------------------------------------------------------------- symmetry group
+@dataclass
+class SignedPerm:
+    perm: np.ndarray    # y' = sign * y[perm]
+    sign: np.ndarray
+
+    def matrix(self) -> np.ndarray:
+        m = len(self.perm)
+        P = np.zeros((m, m))
+        P[np.arange(m), self.perm] = self.sign
+        return P
+
+
+def relabelling_group(sc: Scenario) -> np.ndarray:
+    """All relabellings as signed-permutation matrices (|G|, m, m), duplicates removed.
+
+    Generators: permute Alice's inputs, permute Bob's inputs, flip the outcomes of
+    any observable (A_x -> -A_x), and swap the parties when m_A == m_B. Each maps
+    Q_k onto itself (it maps the word set to itself up to signs)."""
+    _check_binary(sc)
+    ma, mb = sc.inputs_a, sc.inputs_b
+    m = dim(sc)
+    iA = lambda x: x
+    iB = lambda y: ma + y
+    iAB = lambda x, y: ma + mb + x * mb + y
+    mats = {}
+    swaps = (False, True) if ma == mb else (False,)
+    for swap in swaps:
+        for pa in permutations(range(ma)):
+            for pb in permutations(range(mb)):
+                for sa in product((1.0, -1.0), repeat=ma):
+                    for sb in product((1.0, -1.0), repeat=mb):
+                        P = np.zeros((m, m))
+                        # A_x -> sa[x] A_{pa[x]}: new coordinate pa[x] reads old x
+                        for x in range(ma):
+                            P[iA(pa[x]), iA(x)] = sa[x]
+                        for y in range(mb):
+                            P[iB(pb[y]), iB(y)] = sb[y]
+                        for x in range(ma):
+                            for y in range(mb):
+                                P[iAB(pa[x], pb[y]), iAB(x, y)] = sa[x] * sb[y]
+                        if swap:
+                            S = np.zeros((m, m))
+                            for x in range(ma):
+                                S[iA(x), iB(x)] = 1.0
+                                S[iB(x), iA(x)] = 1.0
+                                for y in range(mb):
+                                    S[iAB(x, y), iAB(y, x)] = 1.0
+                            P = S @ P
+                        mats[P.tobytes()] = P
+    return np.stack(list(mats.values()))
+
+
+def group_order(sc: Scenario) -> int:
+    """|G| = (2 if m_A == m_B) * m_A! 2^m_A * m_B! 2^m_B."""
+    from math import factorial
+    ma, mb = sc.inputs_a, sc.inputs_b
+    return (2 if ma == mb else 1) * factorial(ma) * 2 ** ma * factorial(mb) * 2 ** mb
+
+
+# ---------------------------------------------------------------- strictly feasible point
+def _classical_word_value(word, fa, fb) -> float:
+    """Value of a projector word under deterministic outcomes fa[x], fb[y] (0/1)."""
+    from ..builder.reduce import ALICE
+    v = 1.0
+    for party, x, a in word:
+        v *= 1.0 if (fa if party == ALICE else fb)[x] == a else 0.0
+    return v
+
+
+def _quantum_moment_matrix(ms: MomentStructure, rng, d: int = 2) -> np.ndarray:
+    """Real part of the moment matrix of a random quantum strategy: a random pure state
+    on C^d x C^d and random rank-1 projectors for each (party, input, outcome 0)."""
+    from ..builder.reduce import ALICE, BOB
+    sc = ms.scenario
+    _check_binary(sc)
+
+    def proj():
+        v = rng.standard_normal(d) + 1j * rng.standard_normal(d)
+        v /= np.linalg.norm(v)
+        return np.outer(v, v.conj())
+
+    I = np.eye(d)
+    ops = {}
+    for x in range(sc.inputs_a):
+        ops[(ALICE, x, 0)] = np.kron(proj(), I)
+    for y in range(sc.inputs_b):
+        ops[(BOB, y, 0)] = np.kron(I, proj())
+    psi = rng.standard_normal(d * d) + 1j * rng.standard_normal(d * d)
+    psi /= np.linalg.norm(psi)
+    vecs = []
+    for w in ms.words:
+        v = psi.copy()
+        for letter in reversed(w):       # word u = l1 l2 ... ; u|psi> applies the last first
+            v = ops[letter] @ v
+        vecs.append(v)
+    V = np.array(vecs)                   # rows u|psi>; Gamma[u, v] = <u psi | v psi>
+    return (V.conj() @ V.T).real
+
+
+def _affine_project(ms: MomentStructure, M: np.ndarray) -> np.ndarray:
+    """Average every equality group and set fixed entries: the result satisfies the
+    affine constraints exactly in floating point (one value per group)."""
+    flat = M.ravel()
+    cls = ms.cls.ravel()
+    vals = np.bincount(cls, weights=flat, minlength=ms.G) / ms.counts
+    vals[ms.fixed_mask] = ms.fixed_vals[ms.fixed_mask]
+    return vals[ms.cls]
+
+
+def interior_point(ms: MomentStructure, n_quantum: int = 16, seed: int = 12345):
+    """Gamma0: a strictly feasible moment matrix, and mu, a rigorous lower bound on
+    lambda_min(Gamma0) > 0.
+
+    Average of the moment matrices of all deterministic strategies and of n_quantum
+    random qubit strategies (real parts; the real part of a Hermitian PSD matrix is
+    PSD and keeps the equality groups). Deterministic strategies alone are singular at
+    level 2 (A_0 A_1 and A_1 A_0 take equal classical values). The average is then
+    projected onto the affine constraints (group means), so Gamma0 satisfies them
+    exactly as stored; its PSD-ness is then *proved* by the Cholesky test (mu > 0)."""
+    from .rigor import lam_min_lower
+    sc = ms.scenario
+    ia, ib = sc.inputs_a, sc.inputs_b
+    V = []
+    for fa in product(range(sc.outputs_a), repeat=ia):
+        for fb in product(range(sc.outputs_b), repeat=ib):
+            V.append([_classical_word_value(w, fa, fb) for w in ms.words])
+    V = np.array(V)
+    M = (V.T @ V) / V.shape[0]
+    rng = np.random.default_rng(seed)
+    if n_quantum:
+        Q = sum(_quantum_moment_matrix(ms, rng) for _ in range(n_quantum)) / n_quantum
+        M = 0.5 * M + 0.5 * Q
+    G0 = _affine_project(ms, M)
+    mu = float(lam_min_lower(G0[None])[0])
+    if not mu > 0:
+        raise RuntimeError(f"Gamma0 is not strictly feasible (mu = {mu})")
+    if not affine_feasible(ms, G0[None])[0]:
+        raise RuntimeError("Gamma0 violates an equality group")
+    return G0, mu

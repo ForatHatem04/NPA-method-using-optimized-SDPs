@@ -1,0 +1,69 @@
+import numpy as np
+import pytest
+
+from batchnpa.builder import (CHSH_SCENARIO, I3322_SCENARIO, build_moment_structure,
+                              correlator_marginal_batch, local_bound, objective_matrices)
+from batchnpa.screen import geometry as g
+from batchnpa.screen.library import Library, corr_to_cg, repair_points, screen
+from batchnpa.screen.rigor import lam_max_upper, lam_min_lower
+
+
+@pytest.mark.parametrize("sc", [CHSH_SCENARIO, I3322_SCENARIO])
+def test_group_is_signed_permutations_of_the_local_polytope(sc):
+    P = g.relabelling_group(sc)
+    assert len(P) == g.group_order(sc)
+    D = g.deterministic_corr(sc)
+    keys = {r.tobytes() for r in D}
+    assert all((D @ Pg.T)[k].tobytes() in keys for Pg in P[:64] for k in range(len(D)))
+
+
+@pytest.mark.parametrize("sc,level", [(CHSH_SCENARIO, "1"), (CHSH_SCENARIO, "2"),
+                                      (I3322_SCENARIO, "1"), (I3322_SCENARIO, "1+AB"),
+                                      (I3322_SCENARIO, "2")])
+def test_interior_point_is_strictly_feasible(sc, level):
+    ms = build_moment_structure(sc, level)
+    G0, mu = g.interior_point(ms)
+    assert mu > 1e-3 and g.affine_feasible(ms, G0[None])[0]
+
+
+def test_rigorous_eigenvalue_bounds():
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal((10, 20, 20))
+    A = A + A.transpose(0, 2, 1)
+    lam = np.linalg.eigvalsh(A)
+    assert (lam_min_lower(A) <= lam[:, 0]).all() and (lam_max_upper(A) >= lam[:, -1]).all()
+    assert (lam[:, 0] - lam_min_lower(A)).max() < 1e-6
+
+
+def test_corr_roundtrip():
+    rng = np.random.default_rng(1)
+    d = rng.standard_normal((5, g.dim(I3322_SCENARIO)))
+    d0, d2, err = g.cg_to_corr(I3322_SCENARIO, corr_to_cg(I3322_SCENARIO, np.ones(5), d))
+    assert np.abs(d2 - d).max() < 1e-13 and np.abs(d0 - 1).max() < 1e-13
+
+
+def test_screening_is_sound_on_chsh():
+    """Library from 24 solved CHSH instances; every screened label agrees with the truth."""
+    from batchnpa.certify.bounds import _certify_chunk
+    from batchnpa.solvers.reference import _pool_solve, process_pool
+    sc = CHSH_SCENARIO
+    ms = build_moment_structure(sc, "1+AB")
+    cg = correlator_marginal_batch(sc, 40, 0.5, seed_base=3)
+    C, off = objective_matrices(ms, cg)
+    pool, _, _ = process_pool(ms, 1, "CLARABEL", 1e-9)
+    rows = pool.submit(_pool_solve, [(i, C[i], float(off[i])) for i in range(40)]).result()
+    pool.shutdown()
+    v = np.array([r[1] for r in rows])
+    X = np.stack([r[5] for r in rows])
+    ub = _certify_chunk(ms, C, off, np.stack([r[6] for r in rows]))["bound"]
+
+    lib = Library.empty(sc, orbits=True)
+    lib.add_cuts(cg[:24], ub[:24])
+    G0, mu = g.interior_point(ms)
+    y, e, _ = repair_points(ms, X, G0, mu)
+    lib.add_points(y[:24], e[:24])
+    L, Lmin = local_bound(sc, cg[24:]), -local_bound(sc, -cg[24:])
+    r = screen(lib, cg[24:], L, Lmin, 1e-4, K=64)
+    assert (r["upper"] >= v[24:] - 1e-7).all() and (r["lower"] <= ub[24:]).all()
+    assert (r["upper"] >= r["lower"]).all()
+    assert (r["label"] != 0).any()
