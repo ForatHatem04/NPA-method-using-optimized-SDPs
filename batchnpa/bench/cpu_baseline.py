@@ -63,6 +63,24 @@ def usable_cores() -> int:
     return max(1, min(n, int(q))) if q else n
 
 
+def pin_to_cores(cores: int) -> list[int] | None:
+    """Restrict this process (and the worker processes it starts later) to `cores` CPUs.
+
+    Cloud containers often see every host CPU but may use only a few (a cgroup quota).
+    XLA sizes its thread pools from the CPUs it can see, so without pinning a 16-core
+    container runs dozens of XLA threads that the quota then throttles. Pinning makes
+    XLA's pools match the cores, and the reference workers inherit the same CPU set,
+    so both solvers get exactly the same cores. Linux only; returns the CPU ids used,
+    or None where affinity is unsupported (then nothing changes)."""
+    if not hasattr(os, "sched_setaffinity"):
+        return None
+    have = sorted(os.sched_getaffinity(0))
+    use = have[:cores]
+    if len(use) < len(have):
+        os.sched_setaffinity(0, use)
+    return use
+
+
 def _case(spec: str):
     for name, sc, level in CASES:
         if f"{name}:{level}" == spec:
@@ -218,6 +236,8 @@ def main(argv=None):
     p.add_argument("--cores", default="auto",
                    help="cores for BOTH solvers ('auto' = usable logical cores)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no-pin", dest="pin", action="store_false",
+                   help="do not restrict the process to --cores CPUs (Linux affinity)")
     p.add_argument("--solver", default="MOSEK", choices=["MOSEK", "CLARABEL", "SCS", "none"])
     p.add_argument("--ref-tol", type=float, default=1e-8)
     p.add_argument("--chunk", type=int, default=8, help="instances per task sent to a worker")
@@ -241,6 +261,8 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     cores = usable_cores() if args.cores == "auto" else int(args.cores)
+    visible = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    pinned = pin_to_cores(cores) if args.pin else None   # before JAX creates its thread pools
     from ..parallel.devices import configure_cpu_devices
     configure_cpu_devices(cores)  # before JAX is imported anywhere
     import jax
@@ -261,7 +283,8 @@ def main(argv=None):
         from .runlog import append_run
         rid = append_run("cpu_baseline", {"args": vars(args), "admm": admm, "cores": cores,
                                           "logical_cores": os.cpu_count(),
-                                          "cgroup_cpus": cgroup_cpus()},
+                                          "cgroup_cpus": cgroup_cpus(),
+                                          "visible_cpus": visible, "pinned_cpus": pinned},
                          rows, label=args.label, path=args.log or None, argv=argv)
         print(f"# logged run {rid}")
     return rows
