@@ -67,3 +67,18 @@ def test_screening_is_sound_on_chsh():
     assert (r["upper"] >= v[24:] - 1e-7).all() and (r["lower"] <= ub[24:]).all()
     assert (r["upper"] >= r["lower"]).all()
     assert (r["label"] != 0).any()
+
+
+def test_certify_batch_rigorous_option():
+    """rigorous=True (Cholesky proof of lambda_max) stays valid and within 1e-6 of the default."""
+    from batchnpa.builder import random_batch
+    from batchnpa.certify import certify_batch
+    from batchnpa.solvers import ADMMSettings, admm_numpy
+    sc = I3322_SCENARIO
+    ms = build_moment_structure(sc, "1+AB")
+    C, off = objective_matrices(ms, random_batch(sc, 6, seed_base=5))
+    res = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-6, check_every=10))
+    fast = certify_batch(ms, C, off, res.dual_matrix, workers=1)["bound"]
+    rig = certify_batch(ms, C, off, res.dual_matrix, workers=1, rigorous=True)["bound"]
+    assert np.isfinite(rig).all()
+    assert (rig >= fast - 1e-9).all() and (rig - fast).max() < 1e-6
