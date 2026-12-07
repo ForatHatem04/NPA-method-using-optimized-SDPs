@@ -24,8 +24,8 @@
 
 \title{BatchNPA: Throughput-Oriented, Certified NPA Bounds\\for Batches of Bell Inequalities\\[4pt]
 \large Technical report of results to date (development snapshot)}
-\author{Forat Hatem\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}, branch \texttt{FT-initial-research-FHM}}
-\date{30 November 2026}
+\author{Forat Hatem\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}\\ \small branch \texttt{FT-maths-edge-FHM} (work branch \texttt{maths-edge-audit}, PR~\#5)}
+\date{7 December 2026}
 
 \begin{document}
 \maketitle
@@ -42,9 +42,13 @@ composite polynomial~\cite{kang2025} that uses only matrix multiplications.
 This report collects the results obtained so far: correctness against known
 values and MOSEK; a fix for a stall in the adaptive penalty rule; the accuracy
 of the polynomial projection inside ADMM, down to FP16; multi-core scaling;
-first NVIDIA T4 measurements, where compaction of finished instances raises
-throughput $3.4$--$14\times$; and a census of random Bell inequalities showing
-how marginal terms break the exactness of NPA level~1.
+NVIDIA T4, L4 and A100 measurements, where compaction of finished instances
+raises throughput $1.5$--$4.3\times$ ($3.7$--$11.8\times$ end to end with the
+polynomial filter) and a fused on-chip implementation of the polynomial filter
+adds a further $1.3$--$1.7\times$ on Ampere; a same-hardware
+baseline against MOSEK; a count of how often \emph{raw} solver outputs fall below
+the true optimum, which the certificate removes; and a census of random Bell
+inequalities showing how marginal terms break the exactness of NPA level~1.
 \end{abstract}
 
 \tableofcontents
@@ -73,9 +77,12 @@ target a single large problem. We pursue three contributions:
   multiplications, which suit tensor cores. We apply it batched, inside NPA,
   followed by certification.
 \end{enumerate}
-As a scientific demonstration we are building a \emph{hierarchy-tightness
-census}: certified bounds at NPA levels $1$, $1{+}AB$ and $2$ for large numbers
-of random inequalities (Section~\ref{sec:census}).
+The second contribution is measured, not assumed: on 256 instances per case, raw
+SCS values fall below the true optimum on $17$--$23\,\%$ of instances and raw FP32
+ADMM values on $38$--$48\,\%$, while no certified bound does
+(Section~\ref{sec:safety}). As a scientific demonstration we are building a
+\emph{hierarchy-tightness census}: certified bounds at NPA levels $1$, $1{+}AB$
+and $2$ for large numbers of random inequalities (Section~\ref{sec:census}).
 
 %======================================================================
 \section{Problem formulation}
@@ -202,18 +209,39 @@ runs the full ADMM step on its own slice, with no communication, and the batch
 is padded to a multiple of $D$. On CPU, JAX can present the cores as $D$
 devices; the same code splits a batch over several GPUs.
 
-\subsection{Compaction, fallback and overlap}\label{sec:compaction}
+\subsection{Compaction, eviction, rescue and overlap}\label{sec:compaction}
 Instances converge at very different rates (median 500 vs.\ maximum $>$10\,000
-iterations on I3322 $1{+}AB$). With \emph{compaction} the device holds a fixed
-number $P$ of slots: once at least $10\,\%$ of them have finished, their results
-are gathered on the device, copied to the host, and queued instances take the
-slots. The $\rho$ schedule is applied per instance, so an instance's trajectory
-does not depend on when it enters a slot; compaction and masking give identical
-iterates (tested). Polynomial-projection instances not converged after 3000
-iterations are handed to an \texttt{eigh} solver that continues from their
-state. One 50-iteration chunk is always in flight while the host reads the
-previous chunk's flags, and finished instances are certified on CPU threads
-while the device keeps solving.
+iterations on I3322 $1{+}AB$), so the throughput of a batch is set by its slowest
+instance. Two mechanisms address this. With \emph{compaction} the device holds a
+fixed number $P$ of slots: once at least $10\,\%$ of them have finished, their
+results are gathered on the device, copied to the host, and queued instances take
+the slots. An optional \emph{re-pack} pass reorders the free slots by predicted
+cost before refilling. The $\rho$ schedule is applied per instance, so an
+instance's trajectory does not depend on when it enters a slot; compaction and
+masking give identical iterates, and re-packing changes only the schedule
+(tested).
+
+\emph{Eviction with rescue} removes the tail itself. An instance leaves the
+batch when $\max(r,s)$ has not fallen by a factor of two within 1000 iterations
+(after at least 1000), or at the latest after \texttt{fallback\_after}
+$=10\,000$ iterations, and is finished out of band. The same rule applies to
+every projection, so \texttt{eigh} and polynomial runs are directly comparable.
+Three rescue solvers are available: the \texttt{eigh} ADMM, which continues from
+the evicted instance's $(X,Z,U,\rho)$ in a small batch (for an \texttt{eigh} run
+this changes the scheduling only, not the iterates, which was tested); and
+MOSEK, Clarabel or SCS, run in a pool of single-threaded worker processes on the
+CPU while the device keeps solving. The interior-point dual ($Y=-S$, the PSD
+multiplier) passes through the same FP64 certificate, and gives an excess of
+$10^{-9}$ to $2\times10^{-7}$ over the optimum, two to three orders of magnitude
+tighter than ADMM's $\sim10^{-4}$ at this tolerance.
+
+One 50-iteration chunk is always in flight while the host reads the previous
+chunk's flags, and finished instances are certified on CPU threads while the
+device keeps solving. Instances with a non-finite residual are retired at once
+and, under the polynomial projection, restarted by the \texttt{eigh} rescue; a
+non-finite dual certifies to $+\infty$ with \texttt{ok=False}, which is valid and
+settles nothing. If LAPACK fails on a finite iterate, $\lambda_{\max}$ falls back
+to the Gershgorin bound, which is looser but valid.
 
 \subsection{Census pipeline}\label{sec:census-method}
 For each random inequality we compute the local bound $L$ exactly, by
@@ -223,16 +251,21 @@ $\to$ L1 $\to$ L1{+}AB $\to$ L2 (FP32, to \texttt{tol}). Each stage runs only on
 undecided instances. An instance is settled when its certified bound satisfies
 $b\le L+\delta$, which certifies that any quantum violation is below $\delta$;
 here $\delta=10^{-4}(L-L_{\min})$. Higher levels only lower the bound, so a
-settled instance needs no further stages.
+settled instance needs no further stages. A final \texttt{polish} stage repeats
+the last level in FP64 with tolerance $10^{-9}$, only on instances whose bound is
+still within $10^{-2}$ of the local range. Within a stage an instance also stops
+early when its certified bound has reached $L+\delta$ (\texttt{--cert-every});
+the bound recorded is recomputed from the final state, and the rare instance
+whose bound has drifted above $L+\delta$ simply advances to the next stage.
 
 %======================================================================
 \section{Experimental setup}
 %======================================================================
-\paragraph{Hardware.} All results so far are from a development laptop: an
-Intel Core i7-10750H (6 cores / 12 threads, 2.60\,GHz) with 15\,GB RAM, running
-the JAX CPU backend. Section~\ref{sec:gpu} onward adds NVIDIA T4 runs
-(Modal, Kaggle); further L4/A100 sweeps are in \texttt{docs/runs/runs.jsonl}
-but are not yet analysed here. Planned: V100, A100 and H100 tensor-core runs.
+\paragraph{Hardware.} The CPU results are from a development laptop (Intel
+Core i7-10750H, 6 cores / 12 threads, 2.60\,GHz, 15\,GB RAM) and from two
+container hosts with 8 and 16 pinned cores. The GPU results come from three
+NVIDIA devices: a Tesla T4 (Modal and Kaggle), an L4 (Modal) and an
+A100-SXM4-40GB (Modal). V100 and H100 are not measured.
 
 \paragraph{Software.} Python 3.12.3, NumPy 2.5.5, SciPy 1.18.1, JAX/jaxlib
 0.12.1, MOSEK 11.2.9 (1 thread, tolerance $10^{-8}$), Clarabel~\cite{clarabel}
@@ -299,6 +332,45 @@ CGLMP$_3$ L2 (41)   & 100\,\% & 100\,\% & \sci{3.7}{-3} & \sci{3.2}{-3} & 30.7 &
 \end{tabular}
 \end{table}
 
+\subsection{Safety of raw solver outputs}\label{sec:safety}
+An upper bound is only useful if it is never below the true maximum, and the
+\emph{raw} output of a numerical solver is not such a bound. We measure this
+directly: 256 seeded random inequalities per case, truth from MOSEK at tolerance
+$10^{-9}$ (whose dual also goes through our certificate, closing the bracket to
+$1.5\times10^{-8}$ or less on every case), then the raw output of each solver and
+the same dual passed through the FP64 certificate
+(Table~\ref{tab:safety}). A value counts as \emph{below} when it is lower than
+the truth by more than $10^{-7}\max(1,|v|)$.
+
+\begin{table}[t]\centering\small
+\caption{Fraction of 256 instances per case whose \emph{raw} solver value is
+below the MOSEK truth (tolerance $10^{-9}$), and the fraction whose
+\emph{certified} bound is below it. BatchNPA is FP32 ADMM at tol $10^{-5}$.
+Largest raw shortfall is over all solvers. Source: run log, label
+\texttt{safety-laptop} (\texttt{bench/safety.py}).}
+\label{tab:safety}
+\begin{tabular}{lcccccc}\toprule
+Case ($n$) & SCS & SCS $10^{-6}$ & BatchNPA & MOSEK & CLARABEL & Certified\\\midrule
+CHSH L1 (5) & 16.8\,\% & 5.1\,\% & 38.3\,\% & 0.0\,\% & 0.0\,\% & 0\,\%\\
+I3322 $1{+}AB$ (16) & 21.9\,\% & 8.6\,\% & 48.0\,\% & 0.0\,\% & 0.0\,\% & 0\,\%\\
+CGLMP$_3$ $1{+}AB$ (25) & 18.0\,\% & 6.3\,\% & 44.5\,\% & 0.0\,\% & 0.0\,\% & 0\,\%\\
+I3322 L2 (28) & 23.0\,\% & 9.0\,\% & 43.4\,\% & 0.0\,\% & 0.4\,\% & 0\,\%\\\bottomrule
+\end{tabular}
+\end{table}
+
+The raw failure rate is not a corner case. SCS at its default tolerance returns a
+value below the truth on 17--23\,\% of instances, and tightening it to $10^{-6}$
+only halves that; BatchNPA's own FP32 iterates are below the truth on 38--48\,\%
+of instances, with the largest shortfall \sci{7.8}{-5} (CHSH) to
+\sci{5.1}{-4} (I3322 L2). MOSEK and Clarabel are below the truth on 0\,\% and
+0.4\,\% of instances respectively, but neither is a certificate either: they are
+simply accurate enough at this tolerance. \textbf{After certification, none of
+the 5120 solver-instance pairs is below the truth} by more than $10^{-7}$; the
+worst certified shortfall is \sci{6}{-9} (CHSH) and on the other three cases the
+certified bound is slightly \emph{above} the truth, as an upper bound should be.
+This is the empirical content of contribution~2: reduced precision and inexact
+first-order iterates cost tightness, never direction.
+
 \subsection{ADMM stall and the penalty schedule}\label{sec:stall}
 With $\rho$ rebalanced every 50 iterations, up to 13\,\% of instances on the
 harder cases never converged. In one traced instance (I3322 $1{+}AB$, seed 44),
@@ -307,7 +379,7 @@ the primal residual reached \sci{1.9}{-5} at iteration 1000 and then
 $10^{-15}$ and matched Clarabel (5.645789). FP32 was ruled out: FP64 gave
 identical iteration counts. Table~\ref{tab:variants} shows the variant sweep.
 
-\begin{table}[t]\centering\small
+\begin{table}[t]\centering\footnotesize
 \caption{ADMM variants: iterations as median / p90 / max (convergence in
 parentheses if below 100\,\%). 30 random instances, NumPy FP64, tol $10^{-6}$,
 max 20\,000. Source: HISTORY (not in log).}
@@ -348,8 +420,11 @@ on our test batches: CHSH L2 needs 400/3050 iterations (median/max) with both,
 and I3322 $1{+}AB$ 725/4000 vs.\ 725/4050, with median certified excess
 \sci{8.3}{-5} vs.\ \sci{8.8}{-5} and \sci{2.8}{-4} for both. One exception: in a
 1000-instance I3322 $1{+}AB$ batch, one instance ran to the iteration limit with
-the filter while \texttt{eigh} converged (max 7850 iterations). A fallback is
-planned.
+the filter while \texttt{eigh} converged (max 7850 iterations). This is exactly
+the case the eviction-with-rescue path (\S\ref{sec:compaction}) handles: the
+instance leaves the batch at \texttt{fallback\_after} iterations and is finished by
+an \texttt{eigh} ADMM from its own state, so it no longer sets the throughput of
+the run.
 
 The FP16 filter stalls at a residual of about \sci{5}{-3} after roughly 200
 iterations, but \textbf{its certified bounds remain valid}: on CHSH L2 they are
@@ -363,11 +438,14 @@ looser bounds, never wrong ones. Using FP16 for the first 100 iterations only
 \texttt{eigh} 5.04\,s, single filter 4.34\,s, single filter with TF32 matmul
 setting 4.13\,s, FP16 warm start 3.29\,s, FP16 screening (300 iterations,
 coarse bounds) 0.38\,s, FP64 \texttt{eigh} 6.81\,s. The point of the filter is
-tensor-core throughput on GPU, which is not yet measured.
+tensor-core throughput on GPU; that measurement is
+Section~\ref{sec:crossdevice} and Table~\ref{tab:fused}.
 
 \subsection{CPU throughput baselines and multi-core scaling}\label{sec:sharding}
 Table~\ref{tab:baseline} lists the first logged single-device runs.
-Table~\ref{tab:sharding} shows the effect of sharding over CPU devices.
+Table~\ref{tab:sharding} shows the effect of sharding over CPU devices. Since
+sharding alone did not scale, the tail had to go first: the same-hardware
+comparison against MOSEK is Section~\ref{sec:cpu-baseline}.
 
 \begin{table}[t]\centering\small
 \caption{Logged single-device baselines (laptop, JAX CPU FP32, tol $10^{-5}$,
@@ -400,7 +478,7 @@ limit is the slowest instances (median 500 iterations, maximum 7850): each
 device waits for the slowest instance in its slice, which motivates
 \emph{compaction}.
 
-\subsection{First GPU measurements (NVIDIA T4)}\label{sec:gpu}
+\subsection{GPU measurements: NVIDIA T4}\label{sec:gpu}
 Runs on Modal (T4, 16\,GB). Table~\ref{tab:t4} compares masking and compaction
 after the fixes of Section~\ref{sec:compaction}. Before them, throughput
 \emph{fell} with batch size (I3322 $1{+}AB$ \texttt{eigh}: 324, 124, 133 bounds/s
@@ -455,16 +533,46 @@ $n$ & Case & \texttt{eigh} & poly FP32 & poly FP16 & \multicolumn{2}{c}{poly FP3
 peak. The polynomial kernels reach 5--16\,\% of compute and 21--34\,\% of
 bandwidth: below both roofs, so they are limited by overhead. Each of the 31
 matrix products is a separate small library call whose result goes through
-device memory. Evaluating the whole composite polynomial in one fused kernel,
-with intermediates on chip, would cut memory traffic by roughly $45\times$ and
-make the kernel compute-bound (planned).
+device memory.
+
+\paragraph{Fused kernel.} That prediction was tested and holds. A Pallas kernel
+(JAX's tile-level programming model, lowering to Triton on GPU) evaluates the
+whole composite polynomial for one matrix with intermediates on chip and writes
+the result once, padding $n$ to a power of two $\ge16$ ($n=52$ becomes 64,
+$n=28$ stays 28). On the L4 it is $1.3$--$1.7\times$ faster per iteration than the
+unfused filter, and $2.6$--$4.6\times$ faster than \texttt{eigh}
+(Table~\ref{tab:fused}). Certified bounds agree with \texttt{eigh} to
+$0.01$--$0.03$ at a fixed 200 iterations. Two constraints: the Triton backend
+needs compute capability $\ge8.0$, so the T4 (7.5) and V100 (7.0) keep the
+unfused path, and the default Mosaic GPU backend does not lower these dot
+products at all; and two L4 configurations (\texttt{poly-single-tf32} at $n=28$
+and \texttt{poly-fused} at $n=52$, both $B=1024$) produced a non-finite iterate
+that reached the host and aborted certification of the whole run. The robust
+certificate above now returns $+\infty$ for such an instance and the
+\texttt{eigh} rescue restarts it, so the failure mode is contained.
+
+\begin{table}[t]\centering\small
+\caption{L4 (Ampere), ms per batch iteration, FP32, fixed 200 iterations.
+\texttt{screen16-fused} is the FP16 screening filter in the same fused kernel.
+The fused $n=52$, $B=1024$ configuration is absent because of the non-finite
+iterate described in the text. Source: run log, label
+\texttt{fusedcheck-l4-stress}.}
+\label{tab:fused}
+\begin{tabular}{rl r rrr r}\toprule
+$n$ & Case & $B$ & \texttt{eigh} & poly-single & poly-fused & screen16-fused\\\midrule
+28 & I3322 L2 & 1024 & 1.46 & 0.79 & 0.57 ($2.6\times$) & 0.46\\
+41 & CGLMP$_3$ L2 & 1024 & 6.95 & 2.69 & 2.02 ($3.4\times$) & 1.64\\
+52 & I3322 $1{+}AB{+}AAB{+}ABB$ & 256 & 2.32 & 0.83 & 0.50 ($4.6\times$) & 0.42\\\bottomrule
+\end{tabular}
+\end{table}
 
 \paragraph{Full T4 sweep (Kaggle).} A 192-configuration sweep on one Kaggle T4
 (4 cases, $B\in\{64,256,1024,4096\}$, six projection/precision variants, masking
 and compaction, tol $10^{-5}$, at most 20\,000 iterations) confirms that
 compaction is the largest single gain: $3$--$3.5\times$ over masking on the hard
-cases (Table~\ref{tab:kaggle}); masking wins only on CHSH, where all instances
-converge together. FP64 is $5$--$11\times$ slower than FP32. All kernels are
+cases (Table~\ref{tab:kaggle}), and on CHSH it is $1.4\times$ over masking
+(12874 against 9280), because even there the batch empties late. FP64 is
+$5$--$11\times$ slower than FP32. All kernels are
 memory-bound (0.2--0.6 FLOP/byte against a ridge of about 25), and peak memory
 stays below 431\,MB, so batches of $16$k--$64$k fit. The FP16 screen reaches
 1.5k--5.5k bounds/s, but its certified excess (0.006 to 0.10) is far above the
@@ -499,15 +607,96 @@ $10^{-5}$ and $B\ge1024$, FP32 leaves 0.1--0.3\,\% (\texttt{eigh}) and
 iterations, while FP64 \texttt{eigh} converges all of them. A fair comparison applies the same eviction path to
 both projections and compares at equal certified excess.
 
+\subsection{Same-hardware baseline against MOSEK}\label{sec:cpu-baseline}
+A GPU number that beats a laptop says little; the question is efficiency on the
+\emph{same} hardware. We therefore ran MOSEK in one single-threaded process per
+core (the model built once, the objective swapped) against BatchNPA on the same
+cores and the same instances, FP32, tol $10^{-5}$, $B=1024$ for BatchNPA and the
+first 512 instances for MOSEK ($0$ violations everywhere,
+Table~\ref{tab:cpubase}).
+
+\begin{table}[t]\centering\small
+\caption{Certified bounds/s on the same cores: BatchNPA and MOSEK, 8 and 16
+pinned cores, $B=1024$, FP32, tol $10^{-5}$. ``+rescue'' adds eviction after
+1000 iterations with MOSEK as the interior-point rescue. Source: run log, labels
+\texttt{cpu-baseline-modal-cpu8/16} and \texttt{cpu-pinned-modal-cpu8/16}.}
+\label{tab:cpubase}
+\begin{tabular}{lcccc}\toprule
+Case ($n$) & BatchNPA 8 / 16 & MOSEK 8 / 16 & Ratio 8 / 16 & +rescue 8 / 16\\\midrule
+CHSH L1 (5) & 1078 / 725 & 1244 / 2637 & 0.87 / 0.28 & 818 / 673\\
+I3322 $1{+}AB$ (16) & 38.6 / 38.7 & 277 / 567 & 0.14 / 0.07 & 66.0 / 58.7\\
+CGLMP$_3$ $1{+}AB$ (25) & 26.4 / 30.8 & 103 / 240 & 0.26 / 0.13 & 39.2 / 35.7\\
+I3322 L2 (28) & 5.4 / 5.6 & 88 / 183 & 0.06 / 0.03 & 13.2 / 13.2\\\bottomrule
+\end{tabular}
+\end{table}
+
+MOSEK scales linearly with cores; BatchNPA did not scale at all, and on the hard
+cases it is $4$--$16\times$ behind. The reason is the tail, not the iteration
+cost: iterations per instance are p50 $500$, p90 $1650$, p99 $3400$, max $7250$ on
+I3322 $1{+}AB$, and the last few instances run on a nearly empty batch whatever
+the core count, which is up to $70\,\%$ of the wall time. Larger batches do not
+help ($B=8192$ contains a 19\,700-iteration instance). Eviction with an
+interior-point rescue removes most of it: on 4 laptop cores, I3322 $1{+}AB$ at
+$B=1024$ goes from 8.4\,s to 7.1\,s (evict after 1000 iterations, 210 instances)
+and to 6.6\,s (after 500, 467 instances), against 4.7\,s for the ideal batch with
+no tail; against MOSEK on the same 4 cores that is $1.04$--$1.14\times$
+(I3322 and CGLMP$_3$ $1{+}AB$), with the median certified excess improving from
+\sci{2.6}{-4} to \sci{8}{-5}. The interior-point rescue is also \emph{tighter}
+than ADMM, so throughput and accuracy improve together.
+
+The honest reading: on CPU, BatchNPA is at best comparable to MOSEK
+(ceiling $\approx1.3$--$1.5\times$ on the easy case), and the speed case stays on
+the GPU. It also invalidates the older MOSEK timings in
+\texttt{bench.compare}, which ran single-threaded and rebuilt the CVXPY model per
+instance, and therefore measured CVXPY overhead (15 bounds/s on I3322
+$1{+}AB$ against 277 here).
+
+\subsection{Cross-device: T4, L4 and A100}\label{sec:crossdevice}
+Table~\ref{tab:cross} puts the three GPUs side by side at $B=4096$ with
+compaction, the configuration that matters for a census.
+
+\begin{table}[t]\centering\small
+\caption{Certified bounds/s at $B=4096$, compaction, tol $10^{-5}$, one logged
+configuration per cell (three repeats per row, median). T4 from
+\texttt{kaggle-quick}; L4 and A100 from \texttt{v1-fp32-l4-quick},
+\texttt{l4-vs-t4-l4-quick} and \texttt{v1-fp64-a100-quick}. FP64 was run on the
+A100 only with \texttt{eigh}.}
+\label{tab:cross}
+\begin{tabular}{lrrrrrr}\toprule
+& \multicolumn{3}{c}{FP32, \texttt{eigh}} & \multicolumn{3}{c}{FP32, poly}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Case ($n$) & T4 & L4 & A100 & T4 & L4 & A100\\\midrule
+CHSH L1 (5) & 12874 & 15354 & --- & 14687 & 14997 & ---\\
+I3322 $1{+}AB$ (16) & 457 & 2118 & --- & 466 & 1523 & ---\\
+CGLMP$_3$ $1{+}AB$ (25) & 157 & 895 & --- & 215 & 958 & ---\\
+I3322 L2 (28) & 54 & 303 & --- & 81 & 450 & ---\\\midrule
+& \multicolumn{3}{c}{FP64, \texttt{eigh}} & \multicolumn{3}{c}{FP64 vs FP32}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Case ($n$) & T4 & L4 & A100 & T4 & L4 & A100\\\midrule
+CHSH L1 (5) & 2594 & 5665 & 15301 & 5.0 & 2.7 & ---\\
+I3322 $1{+}AB$ (16) & 38 & 217 & 1460 & 12.0 & 9.8 & ---\\
+CGLMP$_3$ $1{+}AB$ (25) & 13 & 62 & 703 & 12.1 & 14.4 & ---\\
+I3322 L2 (28) & 5 & 20 & 293 & 10.8 & 15.2 & ---\\\bottomrule
+\end{tabular}
+\end{table}
+
+The L4 is $1.2$--$5.7\times$ the T4 in FP32 and $2.2$--$5.7\times$ in FP64; the
+gap grows with $n$, i.e.\ exactly where the batch is large enough to matter. The
+A100 in FP64 is a further $2.7$--$15\times$ over the L4 in FP64, and at
+$n=28$ it reaches 293 bounds/s in FP64 against the L4's 303 in FP32: on an A100
+the \emph{tight} FP64 certificate costs essentially nothing at level~2, which makes
+the two-stage pattern (FP32 to find the tail, FP64 to certify) unnecessary there.
+FP64 on the T4 remains unusable ($5$ bounds/s at $n=28$), as reported earlier.
+
 \subsection{Census: first results}\label{sec:census}
 \paragraph{Gaussian full-probability inequalities, 3322.} In a 256-instance run,
 the stages settled 2\,\% (FP16 screen), 30\,\% (L1), 64\,\% (L1{+}AB) and 3\,\% (L2),
 leaving 3 undecided. When solved tightly (FP64, tol $10^{-10}$, confirmed with
 Clarabel), all three have a level-2 bound equal to $L$ within $10^{-9}$. They
 were artifacts of FP32 at tol $10^{-5}$, whose bounds sit about $10^{-4}$ above
-the true value, the same size as $\delta$. A final FP64 stage is therefore
-needed. At this $\delta$ the FP16 screen settles few instances: its bounds are
-too coarse.
+the true value, the same size as $\delta$. The FP64 polish stage
+(\S\ref{sec:census-method}) settles them. At this $\delta$ the FP16 screen settles
+few instances: its bounds are too coarse.
 
 \paragraph{Which random inequalities violate?} Table~\ref{tab:violation} shows
 that the sampling scheme dominates. Gaussian coefficients on the full
@@ -560,19 +749,30 @@ instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 \section{Limitations and threats to validity}
 %======================================================================
 \begin{itemize}
-\item \textbf{Limited GPU data.} Only the T4 so far; tensor-core GPUs (A100,
-  H100) are needed for the TF32/FP16 claims. Laptop timings are for regression
-  tracking only.
-\item \textbf{Single-core \texttt{eigh} baselines} before sharding; MOSEK was
-  limited to 1 thread. A fair comparison gives both the same cores.
-\item \textbf{Embarrassingly parallel workload.} Running MOSEK on many cores is
-  a valid baseline. Our claim must be efficiency on the \emph{same} hardware:
-  bounds per second, per joule and per dollar.
+\item \textbf{GPU coverage is uneven.} T4, L4 and A100 are measured, V100 and
+  H100 are not; the A100 was run in FP64 only, so its TF32/FP16 tensor-core
+  numbers are missing; the fused kernel is measured on the L4 only; and each
+  cell of Table~\ref{tab:cross} is one logged configuration (three repeats)
+  rather than a sweep over batch sizes.
+\item \textbf{Same-hardware baseline covers CPU only.} MOSEK cannot use the GPU,
+  so the GPU comparison is against \emph{bounds per second} and not against an
+  interior-point solver on the same device. Bounds per joule and per dollar are
+  not yet reported: the GPU energy counter works, but RAPL is unavailable in the
+  Modal container, so the CPU side of that ratio is missing.
 \item \textbf{$\lambda_{\max}$ error term} is a backward-error bound, not
-  interval arithmetic (VSDP-style verification~\cite{jansson2008} would make
-  it fully rigorous).
-\item \textbf{Several tables are not in the run log} (exploratory scripts);
-  they will be re-run through the logged harness before publication.
+  interval arithmetic. A rigorous variant (the floating-point Cholesky test of
+  Higham's Theorem~10.3 and Rump~\cite{rump2006}) is implemented as
+  \texttt{certify\_batch(..., rigorous=True)} and covered by a test, but it is
+  not exposed in the benchmark CLI and no table here uses it. It costs one
+  Cholesky per instance and is looser by about \sci{1}{-9} relative.
+\item \textbf{Several tables are not in the run log} (exploratory scripts):
+  Tables~\ref{tab:mosek}, \ref{tab:violation}, \ref{tab:sharding} and the
+  \texttt{bench.compare} timings. They will be re-run through the logged harness
+  before publication.
+\item \textbf{Census scale.} The census covers 3322 fully and 2222/2233 only
+  through the screening stage; the level $1{+}AB{+}AAB{+}ABB$ and level-3 stages
+  are implemented but not yet run at scale, so no hierarchy gap above level~2 is
+  reported.
 \item \textbf{Novelty claims} rest on a literature review still in progress.
 \end{itemize}
 
@@ -580,14 +780,40 @@ instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 \section{Next steps}
 %======================================================================
 \begin{enumerate}
-\item Re-run the T4 sweep with the same stall eviction for \texttt{eigh} and
-  the polynomial, compared at equal certified excess, and at $B=16$k--$64$k;
-  then V100, A100 and H100 (TF32 and FP16 tensor cores).
-\item Compaction of finished instances, and an \texttt{eigh} fallback for
-  instances that stall with the polynomial filter.
-\item Census: a final FP64 stage, the $\lambda$ family, and a full $\lambda$
-  sweep at scale.
-\item Batched certification (currently about 30\,\% of time on easy cases).
+\item \textbf{Close the GPU matrix.} V100 and H100; the A100 in FP32, TF32 and
+  FP16 (it was run in FP64 only); the fused kernel on the A100 and H100; and a
+  sweep over $B$ instead of one configuration per cell, so the L4/A100 crossover
+  against the T4 has error bars.
+\item \textbf{Put a price on the GPU.} Bounds per joule and per dollar need a
+  CPU-side energy measurement (RAPL is unavailable in the Modal container) and
+  Modal's GPU pricing; both are bookkeeping, not new code.
+\item \textbf{The fused kernel at the padding boundary.} $n=52$ pads to 64, and
+  the CGLMP$_3$ level-3 matrix ($n=137$) is beyond the 64 tile limit, so it falls
+  back to the unfused path with no warning at the call site. A second tile size
+  (128) and a recorded \texttt{fused\_active} flag per run would close both gaps;
+  the flag is already in the run log but not yet asserted.
+\item \textbf{Finish the census.} Level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for 3322,
+  89 for CGLMP$_3$) and level 3, then a $\lambda$ sweep at scale with the FP64
+  polish stage, so hierarchy gaps above level~2 are measured, not extrapolated.
+\item \textbf{Rigorous by default.} Expose \texttt{rigorous=True} (Cholesky test)
+  through the benchmark CLI and report at least one table with it, which removes
+  the backward-error caveat on $\lambda_{\max}$.
+\item \textbf{Certified early stop on GPU.} The census already stops an instance
+  once its bound reaches $L+\delta$; that rule has never been timed on an L4 or
+  A100, and it should be the largest remaining census gain for the FP16 screen,
+  whose bounds are too coarse to settle anything on the host side.
+\item \textbf{A verified lower bound.} A rigorous gap stop needs a feasible
+  quantum point (a see-saw point, or a PSD-and-affine repair of $X$); the current
+  \texttt{cert\_gap} rule is a heuristic and should be labelled as one.
+\item \textbf{A roofline for the L4 and A100.} The T4 numbers are bandwidth-bound
+  at 0.2--0.6 FLOP/byte; the L4/A100 numbers above sit on the compute-bound side
+  of that crossover and deserve their own roofline columns, which the existing
+  \texttt{bench/roofline.py} already supports.
+\item \textbf{Paper work.} The literature review behind the novelty claim; a
+  bibliography pass (\cite{jansson2008} and \cite{rump2006} now both point at
+  the right sources); and re-running the exploratory tables
+  (\ref{tab:mosek}, \ref{tab:violation}, \ref{tab:sharding}) through the logged
+  harness.
 \end{enumerate}
 
 \appendix
@@ -598,7 +824,17 @@ python -m batchnpa.bench.run --family i3322 --level 1+AB --batch 256 --repeats 5
 python -m batchnpa.bench.sweep --preset quick --devices all --log --label <tag>
 python -m batchnpa.bench.census --scenario 3322 --n 4096 --cpu-devices auto \
        --devices all --log --label <tag>
+python -m batchnpa.bench.safety --cases chsh:1,i3322:1+AB,cglmp3:1+AB,i3322:2 \
+       --batch 256 --solvers SCS,SCS:1e-6,MOSEK,CLARABEL --log --label safety-<machine>
+python -m batchnpa.bench.cpu_baseline --cores 8 --batch 1024 \
+       --ref-batch 512 --fallback-after 1000 --rescue MOSEK \
+       --log --label cpu-baseline-<machine>
+python -m batchnpa.bench.sweep --preset stress --batches 256,1024 \
+       --cases i3322:2,cglmp3:2,i3322:1+AB+AAB+ABB \
+       --projections eigh,poly-single,poly-fused,screen16-fused \
+       --log --label fusedcheck-<gpu>
 modal run bench_remote/modal_app.py::main --gpu T4 --preset quick
+modal run bench_remote/modal_app.py::main --gpu L4 --preset quick
 \end{verbatim}
 
 \bibliographystyle{plain}

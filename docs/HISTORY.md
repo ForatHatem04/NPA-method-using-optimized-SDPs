@@ -744,6 +744,35 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
 
 ---
 
+### 2026-12-07 · Paper pass: safety table, fused kernel, cross-device, same-hardware baseline
+
+Edits to `docs/paper/batchnpa_results.tex` only (no code change):
+- New §5.3 *Safety of raw solver outputs* (Table 4, label `safety-laptop`):
+  fraction of 256 instances per case whose raw value is below the MOSEK truth
+  (tol 1e-9): SCS 16.8 / 21.9 / 18.0 / 23.0 %, SCS@1e-6 5.1 / 8.6 / 6.3 / 9.0 %,
+  BatchNPA FP32 38.3 / 48.0 / 44.5 / 43.4 %, MOSEK 0, CLARABEL 0 / 0 / 0 / 0.4 %.
+  No certified bound is below the truth in any case; worst certified shortfall
+  6.0e-9 (CHSH); raw BatchNPA shortfalls up to 5.1e-4.
+- New §5.8 *Same-hardware baseline against MOSEK* (Table 13) from
+  `cpu-baseline-modal-cpu8/16` and `cpu-pinned-modal-cpu8/16`, plus the laptop
+  eviction/rescue numbers above.
+- New §5.9 *Cross-device: T4, L4 and A100* (Table 14, B = 4096, compaction):
+  FP32 eigh 12874/15354 (CHSH), 457/2118 (I3322 1+AB), 157/895 (CGLMP₃ 1+AB),
+  54/303 (I3322 L2) for T4/L4; FP64 eigh on A100 15301/1460/703/293, i.e. 2.7–15×
+  the L4 FP64 and equal to the L4's FP32 at n = 28.
+- `\paragraph{Fused kernel}` + Table 11 (label `fusedcheck-l4-stress`): fused
+  0.46–1.46 ms/iter against 0.79–3.02 (`eigh`) and 0.57–3.30 (poly), 1.3–1.7× the
+  unfused filter, 2.6–4.6× `eigh`.
+- Rewrote Limitations and Next steps to match what now exists (fused path,
+  compaction, rescue, census polish, λ family).
+- `refs.bib`: `jansson2008` had a `%` comment after the entry-type comma, which
+  plain BibTeX reads as a field name — the entry was silently dropped. Moved to a
+  line comment. Added `rump2006`.
+- Build: `tectonic -X compile docs/paper/batchnpa_results.tex` (12 pages, no
+  overfull boxes, no undefined references).
+
+---
+
 ## Open issues
 
 1. ~~Stragglers~~: compaction and eigh fallback done (`8e1890a`); GPU confirmation pending.
@@ -751,9 +780,12 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
 3. **The `gap` metric in `bench.run`** is measured against the ADMM primal,
    which can overshoot slightly and give a negative gap. Report bound − MOSEK
    instead.
-4. **λ_max error term.** It uses a LAPACK backward-error bound, not interval
-   arithmetic. Consider Rump's Cholesky test if a fully verified bound is needed.
-5. ~~No GPU numbers yet~~: Modal T4/L4 and Kaggle T4 `quick` done; V100/A100/H100 pending.
+4. ~~λ_max error term~~: `certify_batch(..., rigorous=True)` runs Rump's
+   floating-point Cholesky test (Higham Thm 10.3); covered by a test but not yet
+   exposed in the benchmark CLI or used in any reported table. Tighten by
+   restoring the backward-error term on top of the Cholesky bound if needed.
+5. ~~No GPU numbers yet~~: T4, L4 and A100 (FP64) done; V100, H100 and A100
+   FP32/TF32 pending.
 6. **Census prerequisites:** local bound by enumerating deterministic
    strategies (64 for 3322, 81 for CGLMP₃); running several levels on the
    same instances; compaction for random batches (stragglers).
@@ -773,9 +805,10 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
     previous level (lower levels are leading principal submatrices).
 15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
 16. ~~Stagnation-based fallback~~ (`d1add46`); still ≈5 % evicted at L2, B = 4096.
-17. **Fused polynomial-projection kernel** (Pallas/Triton): one kernel per
-    matrix, intermediates on-chip; expected to lift the T4 numbers from ~20 %
-    of bandwidth toward the compute roof.
+17. ~~Fused polynomial-projection kernel~~ (`poly-fused`, `screen16-fused`):
+    1.3–1.7× the unfused filter and 2.6–4.6× `eigh` on the L4 at n = 28–52. Open:
+    a 128 tile (n = 137 pads past the 64 limit and silently falls back), and the
+    non-finite iterates at n = 52, B = 1024 (issue 22).
 18. ~~Tail re-packing~~ (`acd19ba`); GPU measurement pending (preset `tail`).
 19. **A100/H100 stress runs** (TF32 and FP16 tensor cores).
 20. **Certified early stop on GPU**: measure the census speed-up from
