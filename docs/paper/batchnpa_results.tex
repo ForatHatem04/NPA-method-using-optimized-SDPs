@@ -84,6 +84,33 @@ ADMM values on $38$--$48\,\%$, while no certified bound does
 \emph{hierarchy-tightness census}: certified bounds at NPA levels $1$, $1{+}AB$
 and $2$ for large numbers of random inequalities (Section~\ref{sec:census}).
 
+\subsection{Related work}
+The NPA hierarchy~\cite{npa2007,npa2008} turns a Bell inequality into a sequence
+of SDPs whose optima converge to the quantum value, and the levels we use
+($1$, $1{+}AB$, $2$, and the larger level-$2$ extension) are the standard ones.
+On the solver side, interior-point codes are the default for a single instance:
+MOSEK~\cite{mosek}, which is the reference in this report, and
+Clarabel~\cite{clarabel}. ADMM is the usual alternative when the problem is
+large or the accuracy requirement is modest~\cite{boyd2011,wen2010}, and
+Boghiu and Simonov~\cite{boghiu} run causal-game SDPs on the GPU one problem at
+a time. The polynomial filter we use for the PSD projection is
+Kang et al.~\cite{kang2025}, developed for a single matrix; \S\ref{sec:proj}
+applies it batched and inside the ADMM iteration.
+
+Certification by weak duality is standard: a dual matrix gives a valid bound
+whatever the precision of the iteration, which is what allows the reduced
+precision of \S\ref{sec:proj} and the count in \S\ref{sec:safety}. Making the
+bound rigorous requires bounding the floating-point error of the eigenvalue
+computation; we use a backward-error bound by default and a
+Cholesky-based test~\cite{rump2006} as an option, in the spirit of the verified
+SDP literature~\cite{jansson2008}.
+
+What distinguishes this work is the combination: many \emph{independent} NPA
+problems, sharing one moment-matrix structure, solved as one batch with
+compaction and tail rescue, with a per-instance FP64 certificate. We have not
+completed a systematic search for prior batched NPA solvers, so we do not claim
+that the combination is new (Section~\ref{sec:limitations}).
+
 %======================================================================
 \section{Problem formulation}
 %======================================================================
@@ -307,7 +334,7 @@ I3322, level 2 & 0.2509576$^\dagger$ & 0.2509398 & \\\bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Safety and tightness against MOSEK}
+\subsection{Bounds and tightness against MOSEK}
 We use 50 random inequalities per case, 9 cases, 450 instances in all. ADMM runs
 in FP32 with tolerance $10^{-5}$. \textbf{No certified bound was below MOSEK's
 value} (beyond $10\times$ MOSEK's tolerance), both before and after the
@@ -746,7 +773,7 @@ instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 3322) for instances still undecided after level 2.
 
 %======================================================================
-\section{Limitations and threats to validity}
+\section{Limitations and threats to validity}\label{sec:limitations}
 %======================================================================
 \begin{itemize}
 \item \textbf{GPU coverage is uneven.} T4, L4 and A100 are measured, V100 and

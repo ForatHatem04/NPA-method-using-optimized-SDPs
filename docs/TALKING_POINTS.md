@@ -99,9 +99,13 @@ FP64 `polish` stage plus `--cert-every` early stop in the census.
 5. **A verified lower bound.** A rigorous gap stop needs a feasible quantum
    point (see-saw, or PSD-and-affine repair of X); `cert_gap` is a heuristic and
    is now labelled as one.
-6. **Related work is thin.** cuADMM, cuLoRADS, CuClarabel, `ncpol2sdpa`,
-   SymDPoly/RepLAB and the rigorous-SOS line. Each needs verifying before it is
-   cited; I did not add them to avoid citing from memory.
+6. **Related work is thin.** I added a short §1.1 that cites only what was
+   already verified in the repo (NPA, MOSEK, Clarabel, ADMM, Kang et al.,
+   Boghiu & Simonov, Jansson, Rump) and says explicitly that no systematic
+   search was completed, so the combination claim is not staked on it. Still
+   worth adding, after you verify each one: cuADMM, cuLoRADS, CuClarabel,
+   `ncpol2sdpa`, SymDPoly/RepLAB and the rigorous-SOS line. Cite them from the
+   source, not from memory.
 7. **Exploratory tables** (`tab:mosek`, `tab:violation`, `tab:sharding`) are not
    in the run log and should be re-run through the logged harness.
 
