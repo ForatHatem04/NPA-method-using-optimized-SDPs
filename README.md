@@ -61,4 +61,4 @@ above the SCS estimate it was built from, and a 1e-12 SCS solve of the same
 relaxation stays at or below every bound (slack 2e-8 to 9e-7). The tests replay
 the recorded certificates, check the closed forms and the local bounds, and
 require malformed certificates to be rejected.
-[Records](benchmarks/projector-hierarchy.json)
+[Records](benchmarks/projector-hierarchy.json). The SCS re-solve at tolerance 1e-12 is reproduced by `python -m batchnpa.check_hierarchy benchmarks/projector-hierarchy.json`.
