@@ -211,3 +211,13 @@ def test_cli_writes_records(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["runs"][0]["family"] == "i3322"
     with pytest.raises(SystemExit):
         main(["--tolerance", "0"])
+
+
+def test_scs_recheck_confirms_certified_bounds():
+    from batchnpa.check_hierarchy import check
+
+    result = check(RECORDS, tolerance=1e-12, comparison_tolerance=1e-7)
+    assert result["passed"]
+    assert len(result["runs"]) == len(SIZES)
+    with pytest.raises(ValueError):
+        check(RECORDS, tolerance=0.0, comparison_tolerance=1e-7)
