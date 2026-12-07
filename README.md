@@ -1,6 +1,6 @@
 # BatchNPA
 
-BatchNPA computes upper bounds on the quantum value of Bell inequalities. The first implementation solves CHSH and arbitrary real two-setting, two-outcome full-correlation objectives at level one of the NPA hierarchy. One JAX operation processes a batch of independent objectives on the selected device. A CPU verifier returns a rigorous interval for each optimum.
+BatchNPA computes upper bounds on the quantum value of Bell inequalities. The first implementation solves CHSH and arbitrary real two-setting, two-outcome full-correlation objectives at level one of the NPA hierarchy. One JAX operation processes a batch of independent objectives on the selected device. A CPU verifier returns a rigorous interval for each optimum. A second path solves the CGLMP₃ and I3322 projector relaxations at levels 1, 1+AB and 2 and certifies them in exact rational arithmetic.
 
 [Open the GPU pilot in Colab](https://colab.research.google.com/github/ForatHatem04/NPA-method-using-optimized-SDPs/blob/main/notebooks/chsh_gpu.ipynb) · [Research proposal and compute credits](docs/research-credits.md) · [Project roadmap](https://github.com/ForatHatem04/NPA-method-using-optimized-SDPs/issues/1)
 
@@ -31,4 +31,34 @@ For coefficient matrix W, the objective is the unnormalized sum of Wᵢⱼ times
 
 The symmetric objective C has W/2 in its upper right block. Any vector y with diag(y) − C positive semidefinite gives the upper bound ∑yᵢ by weak duality. The verifier takes a diagonal suggested by ADMM, repairs it if needed, and checks its two-by-two Schur complement using rational arithmetic. The row sums of |C| also supply a feasible diagonal. For the lower bound it fixes Alice's vector overlap t ∈ [−1, 1] and aligns each Bob vector with its weighted Alice sum. Each resulting norm is rounded down using an integer square root. Bounds refer to the exact binary coefficients stored in the record.
 
-The present verifier uses the special four-observable block structure. The next milestone is a general projector-word builder for CGLMP₃ and I3322 at levels 1, 1+AB and 2, followed by certification for those larger matrices. GPU measurements, MOSEK validation and multi-node scaling are open milestones. [Build order and acceptance criteria](https://github.com/ForatHatem04/NPA-method-using-optimized-SDPs/issues/1)
+The present verifier uses the special four-observable block structure. GPU measurements, MOSEK validation and multi-node scaling are open milestones. [Build order and acceptance criteria](https://github.com/ForatHatem04/NPA-method-using-optimized-SDPs/issues/1)
+
+## Projector hierarchies beyond the pilot
+
+`batchnpa/hierarchy.py` builds the projector-word moment matrices of CGLMP₃
+and I3322 at levels 1, 1+AB and 2, solves one relaxation with SCS, and turns
+the dual into an exact rational bound: an integer PSD factor and a vector of
+nonnegative integer probability multipliers, evaluated in integer arithmetic.
+No step of the bound is a floating-point error estimate, so it holds to the
+last bit.
+
+```sh
+python -m batchnpa.hierarchy --out benchmarks/projector-hierarchy.json
+```
+
+| Family | Level | Matrix | Groups | Certified bound |
+|---|---|---|---|---|
+| CGLMP₃ | 1 | 9 | 34 | 3.154700550 |
+| CGLMP₃ | 1+AB | 25 | 98 | 2.914854413 |
+| CGLMP₃ | 2 | 41 | 250 | 2.914855114 |
+| I3322 | 1 | 7 | 22 | 0.366025425 |
+| I3322 | 1+AB | 16 | 58 | 0.251470977 |
+| I3322 | 2 | 28 | 154 | 0.250940532 |
+
+The level-1 bounds are the closed forms 2 + 2/√3 and (√3 − 1)/2, and level
+1+AB already reaches 1 + √(11/3) for CGLMP₃. Each bound lies 1e-8 to 8e-7
+above the SCS estimate it was built from, and a 1e-12 SCS solve of the same
+relaxation stays at or below every bound (slack 2e-8 to 9e-7). The tests replay
+the recorded certificates, check the closed forms and the local bounds, and
+require malformed certificates to be rejected.
+[Records](benchmarks/projector-hierarchy.json)

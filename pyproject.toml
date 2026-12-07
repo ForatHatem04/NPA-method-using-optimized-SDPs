@@ -13,4 +13,4 @@ dependencies = ["jax>=0.4.35", "numpy>=1.26"]
 test = ["pytest>=8", "cvxpy>=1.6", "scs>=3.2"]
 
 [tool.setuptools]
-packages = ["batchnpa"]
+packages = ["batchnpa", "batchnpa.builder"]
