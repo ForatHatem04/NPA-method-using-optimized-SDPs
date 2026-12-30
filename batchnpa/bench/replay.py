@@ -9,7 +9,8 @@
    Cached in results/replay_<scenario>_<level>_<family>_<n+test>.npz.
 2. Replay: shuffle the n library instances; for each library size N, build the cut and
    point library from the first N (with and without relabelling orbits) and screen the
-   held-out test instances with each K (cuts in the transfer LP).
+   held-out test instances with each K (cuts in the transfer LP; a cascade over the
+   listed K up to that value, stopping once rule 1 holds).
 3. Report, per (N, orbits, K): fraction settled by rule 1 / rule 2, wrong labels
    (must be 0; checked against the MOSEK truth), contradictions (lower > certified
    truth or upper < MOSEK value; must be 0), median upper - lower gap, and screening
@@ -75,8 +76,16 @@ def main(argv=None):
     p.add_argument("--test", type=int, default=256, help="held-out instances to screen")
     p.add_argument("--sizes", default="16,64,256,1024,4096")
     p.add_argument("--K", default="64,256,1024")
+    p.add_argument("--pre", type=int, default=256, help="cuts expanded over their orbit")
+    p.add_argument("--pre-points", type=int, default=64, help="points expanded over their orbit")
     p.add_argument("--orbits", default="0,1")
     p.add_argument("--delta-rel", type=float, default=1e-4)
+    p.add_argument("--workers", type=int, default=0,
+                   help="processes for the per-instance bounds/LPs (0 = in the main process)")
+    p.add_argument("--tau", default="0.3", help="orbit-index margins, comma-separated; "
+                   "'none' = rank by the full orbit scan")
+    p.add_argument("--lp", default="dsimplex", help="transfer-LP methods, comma-separated: "
+                   "dsimplex, highs-ds, highs-ipm, mosek-primal, mosek-dual, mosek-ipm")
     p.add_argument("--tol", type=float, default=1e-9, help="MOSEK tolerance (truth)")
     p.add_argument("--truth-margin", type=float, default=1e-7)
     p.add_argument("--cores", default="auto")
@@ -108,35 +117,53 @@ def main(argv=None):
     print(f"# test: truly <= L+eps {noviol_true.mean():.3f}, truly > L+eps {viol_true.mean():.3f}, "
           f"repair t median {np.median(t):.1e}", flush=True)
 
+    pool = None
+    if args.workers > 0:
+        from concurrent.futures import ProcessPoolExecutor
+        pool = ProcessPoolExecutor(args.workers)
     rows = []
     for orbits in [bool(int(o)) for o in args.orbits.split(",")]:
-        for N in [int(s) for s in args.sizes.split(",") if int(s) <= args.n]:
-            lib = Library.empty(sc, orbits)
+        for N, tau in [(int(s), t) for s in args.sizes.split(",") if int(s) <= args.n
+                       for t in args.tau.split(",")]:
+            tau = None if tau == "none" else float(tau)
+            t_idx = time.perf_counter()
+            lib = Library.empty(sc, orbits, tau=tau)
             sel = lib_idx[:N]
             lib.add_cuts(D["cg"][sel], D["bound"][sel])
             lib.add_points(y[sel], e[sel])
-            for K in [int(k) for k in args.K.split(",")]:
+            t_idx = time.perf_counter() - t_idx
+            stored = len(lib.cut_index) / max(1, N) if lib.cut_index is not None else lib.order
+            Klist = [int(k) for k in args.K.split(",")]
+            for lp, K in [(lp, K) for lp in args.lp.split(",") for K in Klist]:
+                if not orbits and K != Klist[0]:
+                    continue  # K barely matters without orbits (N cuts); one K is enough
+                Ks = [k for k in Klist if k <= K]  # cascade up to K
+                if True:  # compile the JAX ranking for this (N, K): untimed warm-up
+                    w = 1 if pool is None else 4 * args.workers  # also starts and warms every worker
+                    screen(lib, D["cg"][test[:w]], L[:w], Lmin[:w], args.delta_rel, Ks,
+                           args.pre, args.pre_points, lp=lp, pool=pool)
                 t0 = time.perf_counter()
-                r = screen(lib, D["cg"][test], L, Lmin, args.delta_rel, K)
+                r = screen(lib, D["cg"][test], L, Lmin, args.delta_rel, Ks, args.pre, args.pre_points, lp=lp, pool=pool)
                 dt = (time.perf_counter() - t0) / len(test)
                 lab = r["label"]
                 wrong = int(((lab == 1) & viol_true).sum() + ((lab == -1) & noviol_true).sum())
                 contra = int(((r["lower"] > tu) | (r["upper"] < tv - args.truth_margin * np.maximum(1, np.abs(tv)))).sum())
-                row = {"orbits": orbits, "N": N, "K": K,
+                row = {"orbits": orbits, "N": N, "K": K, "lp": lp, "tau": tau, "images_per_cut": stored,
+                       "library_build_s": t_idx,
                        "rule1": float((lab == 1).mean()), "rule2": float((lab == -1).mean()),
                        "settled": float((lab != 0).mean()),
                        "rule1_of_noviol": float((lab == 1)[noviol_true].mean()) if noviol_true.any() else None,
                        "rule2_of_viol": float((lab == -1)[viol_true].mean()) if viol_true.any() else None,
                        "wrong": wrong, "contradictions": contra,
                        "gap_median": float(np.median(r["upper"] - r["lower"])),
-                       "upper_excess_median": float(np.median(r["upper"] - tu)),
-                       "screen_ms": dt * 1e3}
+                       "screen_ms": dt * 1e3,
+                       "rank_ms": r["rank_s"] / len(test) * 1e3,
+                       "bounds_ms": r["bounds_s"] / len(test) * 1e3}
                 rows.append(row)
-                print(f"orbits={int(orbits)} N={N:5} K={K:5}: rule1 {row['rule1']:.3f} rule2 {row['rule2']:.3f} "
+                print(f"orbits={int(orbits)} N={N:5} tau={str(tau):4} {lp:8} K={K:5}: rule1 {row['rule1']:.3f} rule2 {row['rule2']:.3f} "
                       f"settled {row['settled']:.3f}  wrong {wrong} contra {contra}  "
-                      f"gap {row['gap_median']:.3f}  {row['screen_ms']:.1f} ms", flush=True)
-                if not orbits:
-                    break  # K barely matters without orbits (N cuts); one K is enough
+                      f"gap {row['gap_median']:.3f}  {row['screen_ms']:.1f} ms "
+                      f"(rank {row['rank_ms']:.1f} + bounds {row['bounds_ms']:.1f})", flush=True)
     if args.log is not None:
         from .runlog import append_run
         settings = {"args": vars(args), "cores": cores, "dataset": str(path), "mu": mu,

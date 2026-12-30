@@ -22,6 +22,16 @@ last stage are candidate violations; for them we keep the certified bound at
 every level (hierarchy gaps). The FP64 polish stage settles instances whose
 quantum value equals the local bound but whose FP32 bound sat just above it.
 
+Walls (--walls, binary outcomes only): every certified bound of an earlier chunk
+is a valid inequality ("wall") for the deepest level, because the NPA sets are
+nested. Before its stages run, each chunk is screened against the walls of the
+chunks already finished (batchnpa.screen.library: orbit-index ranking in JAX, then
+the transfer LPs on --wall-workers processes). Screening runs in the background
+thread that prepares the chunk, so it overlaps the device solve of the previous
+chunk; an instance it settles (bound <= L + delta) skips every stage. Chunk j is
+screened against the walls of chunks <= j - 2 (j - 1 is still being solved), at most
+--walls-max walls.
+
 Families: "full" (Gaussian coefficients on the full probability table) or
 "mixed" (correlators + lam x marginals, binary outcomes; lam = 0 is XOR games).
 Every stage uses compaction with --slots device slots.
@@ -130,6 +140,11 @@ def main(argv=None):
                    help="split each batch over devices: 1, all, or a count (GPUs, or CPU devices)")
     p.add_argument("--cpu-devices", default=None,
                    help="expose the CPU as N JAX devices ('auto' = usable cores); use with --devices all")
+    p.add_argument("--walls", action="store_true",
+                   help="screen each chunk against the certified bounds of earlier chunks first")
+    p.add_argument("--walls-max", type=int, default=16384, help="largest wall library")
+    p.add_argument("--wall-workers", type=int, default=4, help="processes for the wall LPs")
+    p.add_argument("--wall-K", default="64,256,1024", help="cut counts of the LP cascade")
     p.add_argument("--resume", action="store_true",
                    help="continue from the checkpoint of an interrupted run with the same settings")
     p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH")
@@ -159,7 +174,16 @@ def main(argv=None):
     if not args.no_polish:
         stages.append(("polish", levels[-1], polish_st))
     stage_dtype = {"polish": "float64"}
-    names = [s[0] for s in stages]
+    names = (["walls"] if args.walls else []) + [s[0] for s in stages]
+    lib = pool = None
+    if args.walls:
+        if args.scenario == "cglmp3":
+            raise SystemExit("--walls needs binary outcomes (3322, chsh)")
+        from concurrent.futures import ProcessPoolExecutor
+        from ..screen.library import Library, screen
+        lib = Library.empty(Scenario(*SCEN[args.scenario]))
+        pool = ProcessPoolExecutor(args.wall_workers) if args.wall_workers > 0 else None
+        wall_Ks = tuple(int(k) for k in args.wall_K.split(","))
 
     from ..parallel.devices import batch_devices
     runner = StageRunner(sc, "float32", devices=batch_devices(args.devices))
@@ -181,24 +205,54 @@ def main(argv=None):
                                            "cpu_devices", "out")}, sort_keys=True)
     first_start, wall_before = 0, 0.0
     if args.resume and ckpt.exists():
-        z = np.load(ckpt, allow_pickle=False)
-        if str(z["fingerprint"]) != fingerprint:
-            raise SystemExit(f"checkpoint {ckpt} was written with different settings")
-        for k in out:
-            out[k] = z[k]
-        for nm in names:
-            iters[nm] = z[f"iters_{nm}"]
-        settled_at = z["settled_at"]
-        stats = json.loads(str(z["stats"]))
-        first_start, wall_before = int(z["next_start"]), float(z["wall_s"])
+        with np.load(ckpt, allow_pickle=False) as z:  # closed: Windows cannot replace an open file
+            if str(z["fingerprint"]) != fingerprint:
+                raise SystemExit(f"checkpoint {ckpt} was written with different settings")
+            for k in out:
+                out[k] = z[k]
+            for nm in names:
+                iters[nm] = z[f"iters_{nm}"]
+            settled_at = z["settled_at"]
+            stats = json.loads(str(z["stats"]))
+            first_start, wall_before = int(z["next_start"]), float(z["wall_s"])
         print(f"# resumed from {ckpt}: {first_start}/{N} done", flush=True)
 
-    def make_chunk(start):
+    def gen_cg(start):
         m = min(args.chunk, N - start)
-        cg = (correlator_marginal_batch(sc, m, args.lam, seed_base=args.seed, start=start)
-              if args.family == "mixed" else random_batch(sc, m, seed_base=args.seed, start=start))
+        return (correlator_marginal_batch(sc, m, args.lam, seed_base=args.seed, start=start)
+                if args.family == "mixed" else random_batch(sc, m, seed_base=args.seed, start=start))
+
+    def make_chunk(start, snap=None):
+        cg = gen_cg(start)
         vals = cg @ D.T
-        return cg, vals.max(1), vals.min(1)
+        L, Lmin = vals.max(1), vals.min(1)
+        walls = None
+        if snap is not None and len(snap.b):   # in this background thread: overlaps the solve
+            t0 = time.perf_counter()
+            walls = screen(snap, cg, L, Lmin, args.delta_rel, wall_Ks, pool=pool)
+            walls["time_s"], walls["library"] = time.perf_counter() - t0, len(snap.b)
+        return cg, L, Lmin, walls
+
+    finished = []   # starts of finished chunks whose walls are not in the library yet
+
+    def sync_walls(start_next):
+        """Before screening the chunk at start_next: add the walls of every finished
+        chunk at least two chunks earlier. The chunk just before is still being solved
+        when the next one is prepared, so this is what an uninterrupted run can use, and
+        making it explicit keeps a resumed run identical."""
+        while lib is not None and finished and finished[0] <= start_next - 2 * args.chunk:
+            s0 = finished.pop(0)
+            add_walls(s0, gen_cg(s0))
+
+    def add_walls(start, cg):
+        """Best certified bound of each instance of a finished chunk -> walls."""
+        if len(lib.b) >= args.walls_max:
+            return
+        sl = slice(start, start + len(cg))
+        b = np.fmin.reduce([out[f"bound_{nm}"][sl] for nm in names if nm != "walls"])
+        ok = np.flatnonzero(np.isfinite(b))[: args.walls_max - len(lib.b)]
+        if ok.size:
+            lib.add_cuts(cg[ok], b[ok])
 
     def save_checkpoint(next_start, wall):
         tmp = ckpt.with_name(ckpt.stem + ".tmp.npz")
@@ -209,23 +263,42 @@ def main(argv=None):
     from concurrent.futures import ThreadPoolExecutor
     gen = ThreadPoolExecutor(max_workers=1)   # prepares the next chunk during the current solve
     starts = list(range(first_start, N, args.chunk))
-    pending = gen.submit(make_chunk, starts[0]) if starts else None
+    finished.extend(range(0, first_start, args.chunk))  # resumed: rebuilt by sync_walls
+
+    def snap(start_next):
+        if lib is None:
+            return None
+        sync_walls(start_next)
+        return lib.snapshot()
+    pending = gen.submit(make_chunk, starts[0], snap(starts[0])) if starts else None
 
     print(f"# devices: {[f'{d} {d.device_kind}' for d in jax.devices()]}", flush=True)
     t_start = time.perf_counter() - wall_before
     for ci, start in enumerate(starts):
-        cg, L, Lmin = pending.result()
-        if ci + 1 < len(starts):
-            pending = gen.submit(make_chunk, starts[ci + 1])
+        cg, L, Lmin, walls = pending.result()
+        if ci + 1 < len(starts):   # screened against walls of chunks <= ci - 1 (see sync_walls)
+            pending = gen.submit(make_chunk, starts[ci + 1], snap(starts[ci + 1]))
         m = len(cg)
         sl = slice(start, start + m)
         out["local"][sl], out["local_min"][sl] = L, Lmin
         delta = args.delta_rel * (L - Lmin)
         active = np.ones(m, bool)
+        if args.walls:
+            s = stats["walls"]
+            s["instances"] += m
+            if walls is not None:
+                out["bound_walls"][sl] = walls["upper"]
+                ok = walls["label"] == 1
+                settled_at[start + np.flatnonzero(ok)] = names.index("walls")
+                active[ok] = False
+                s["settled"] += int(ok.sum())
+                s["screen_s"] = s.get("screen_s", 0.0) + walls["time_s"]
+                s["rank_s"] = s.get("rank_s", 0.0) + walls["rank_s"]
+                s["library_last"] = walls["library"]
         for si, (name, level, st) in enumerate(stages):
             idx = np.flatnonzero(active)
             if name == "polish" and idx.size:  # only borderline instances can be settled
-                prev = out[f"bound_{names[si - 1]}"][start + idx]
+                prev = out[f"bound_{names[names.index(name) - 1]}"][start + idx]
                 idx = idx[prev - L[idx] <= args.polish_margin * (L[idx] - Lmin[idx])]
             if idx.size == 0:
                 continue
@@ -234,7 +307,7 @@ def main(argv=None):
             out[f"bound_{name}"][start + idx] = r["bound"]
             iters[name][start + idx] = r["iters"]
             ok = r["bound"] <= L[idx] + delta[idx]
-            settled_at[start + idx[ok]] = si
+            settled_at[start + idx[ok]] = names.index(name)
             active[idx[ok]] = False
             s = stats[name]
             s["instances"] += int(idx.size); s["settled"] += int(ok.sum())
@@ -242,6 +315,7 @@ def main(argv=None):
             s["padded_instances"] += int(r["padded_to"])
             for k in ("solve_s", "certify_s", "compile_s"):
                 s[k] += r[k]
+        finished.append(start)
         done = start + m
         save_checkpoint(done, time.perf_counter() - t_start)
         if os.environ.get("BATCHNPA_CENSUS_STOP_AFTER") == str(ci + 1):  # test hook
@@ -249,6 +323,8 @@ def main(argv=None):
         print(f"[{done:>8d}/{N}] undecided after all stages: {int((settled_at[:done] < 0).sum())}  "
               f"elapsed {time.perf_counter() - t_start:7.1f}s", flush=True)
     gen.shutdown()
+    if pool is not None:
+        pool.shutdown()
     wall = time.perf_counter() - t_start
 
     # ---------------- summary ----------------

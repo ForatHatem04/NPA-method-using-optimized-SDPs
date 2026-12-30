@@ -63,7 +63,55 @@ def test_screening_is_sound_on_chsh():
     y, e, _ = repair_points(ms, X, G0, mu)
     lib.add_points(y[:24], e[:24])
     L, Lmin = local_bound(sc, cg[24:]), -local_bound(sc, -cg[24:])
-    r = screen(lib, cg[24:], L, Lmin, 1e-4, K=64)
+    r = screen(lib, cg[24:], L, Lmin, 1e-4, Ks=(64,))
     assert (r["upper"] >= v[24:] - 1e-7).all() and (r["lower"] <= ub[24:]).all()
     assert (r["upper"] >= r["lower"]).all()
     assert (r["label"] != 0).any()
+
+
+@pytest.mark.parametrize("K", [5, 64, 400])
+def test_dual_simplex_matches_highs(K):
+    """The dense dual simplex reaches the HiGHS optimum of the transfer LP, also with
+    duplicated (degenerate) rows, and its early stop still certifies the target."""
+    from batchnpa.screen.library import _dual_simplex_alpha, _lp_alpha, _rigorous_U
+    rng = np.random.default_rng(K)
+    m = 15
+    for trial in range(20):
+        c = rng.standard_normal(m)
+        Ck = rng.standard_normal((K, m))
+        Ck = np.concatenate([Ck, Ck[: K // 4]])                     # duplicate rows
+        bk = np.abs(Ck).sum(1) * rng.uniform(0.2, 1.0, len(Ck))     # y = 0 is feasible
+        bk[K:] = bk[: K // 4]
+        U_ref = _rigorous_U(c, Ck, bk, _lp_alpha(c, Ck, bk, "highs-ds"))
+        a = _dual_simplex_alpha(c, Ck, bk)
+        assert (a >= 0).all()
+        U = _rigorous_U(c, Ck, bk, a)
+        assert U <= U_ref + 1e-8 * (1 + abs(U_ref))
+        target = U_ref + 0.1 * (np.abs(c).sum() - U_ref)
+        assert _rigorous_U(c, Ck, bk, _dual_simplex_alpha(c, Ck, bk, target)) <= target + 1e-9
+
+
+def test_orbit_index_finds_every_close_image():
+    """Every orbit image within tau / 2 of a canonical query is stored, and the
+    two-stage top-K equals a brute-force top-K over the stored images."""
+    from batchnpa.screen.library import _OrbitIndex
+    sc = I3322_SCENARIO
+    lib = Library.empty(sc, orbits=True, tau=None)
+    rng = np.random.default_rng(5)
+    V = lib.canonical(rng.standard_normal((300, g.dim(sc))))
+    V /= np.linalg.norm(V, axis=1, keepdims=True)
+    idx = _OrbitIndex(lib, tau=0.3)
+    idx.add(V, 0)
+    stored = set(zip(idx.i.tolist(), idx.g.tolist()))
+    D = lib.canonical(rng.standard_normal((20, g.dim(sc))))
+    D /= np.linalg.norm(D, axis=1, keepdims=True)
+    for c in D:
+        S = V @ lib.orbit_t(c).T                                  # (N, |G|) cosines
+        close = np.argwhere(np.sqrt(np.maximum(0, 2 - 2 * S)) < 0.3 / 2 - 1e-9)
+        assert all((int(i), int(gg)) in stored for i, gg in close)
+    i, gg, sc_ = idx.query(D, 64)
+    brute = D.astype(np.float32) @ idx.V.T
+    ref = -np.sort(-brute, axis=1)[:, :64]
+    assert np.allclose(sc_, ref, atol=1e-5)
+    assert np.allclose(np.einsum("qkm,qm->qk", lib.sign[gg] * np.take_along_axis(
+        V[i], lib.perm[gg], axis=2), D), sc_, atol=1e-5)          # (i, g) really scores sc_

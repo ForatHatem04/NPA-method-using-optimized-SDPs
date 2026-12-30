@@ -18,16 +18,19 @@ def _run(out, extra=(), env_extra=None):
                           capture_output=True, text=True, env=env, timeout=900)
 
 
-def test_resume_equals_uninterrupted(tmp_path):
+@pytest.mark.parametrize("walls", [(), ("--walls", "--wall-workers", "2")])
+def test_resume_equals_uninterrupted(tmp_path, walls):
+    """With --walls the library is rebuilt from the finished chunks on resume, so the
+    screening of later chunks (and everything after it) must be identical too."""
     full = tmp_path / "full.npz"
-    r = _run(full)
+    r = _run(full, extra=walls)
     assert r.returncode == 0, r.stderr[-2000:]
 
     part = tmp_path / "part.npz"
-    r = _run(part, env_extra={"BATCHNPA_CENSUS_STOP_AFTER": "1"})
+    r = _run(part, extra=walls, env_extra={"BATCHNPA_CENSUS_STOP_AFTER": "1"})
     assert r.returncode != 0 and "test hook" in (r.stderr + r.stdout)
     assert (tmp_path / "part.ckpt.npz").exists() and not part.exists()
-    r = _run(part, extra=["--resume"])
+    r = _run(part, extra=[*walls, "--resume"])
     assert r.returncode == 0 and "resumed from" in r.stdout, r.stderr[-2000:]
     assert not (tmp_path / "part.ckpt.npz").exists()
 

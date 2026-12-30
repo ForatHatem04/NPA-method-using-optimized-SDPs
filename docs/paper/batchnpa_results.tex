@@ -43,8 +43,11 @@ This report collects the results obtained so far: correctness against known
 values and MOSEK; a fix for a stall in the adaptive penalty rule; the accuracy
 of the polynomial projection inside ADMM, down to FP16; multi-core scaling;
 first NVIDIA T4 measurements, where compaction of finished instances raises
-throughput $3.4$--$14\times$; and a census of random Bell inequalities showing
-how marginal terms break the exactness of NPA level~1.
+throughput $3.4$--$14\times$; a census of random Bell inequalities showing
+how marginal terms break the exactness of NPA level~1; and certificate reuse,
+in which certified bounds become valid walls for new instances and a small
+transfer LP, solved by a dense dual simplex $8$--$11\times$ faster than HiGHS,
+settles half of the held-out instances without an SDP.
 \end{abstract}
 
 \tableofcontents
@@ -217,6 +220,54 @@ undecided instances. An instance is settled when its certified bound satisfies
 $b\le L+\delta$, which certifies that any quantum violation is below $\delta$;
 here $\delta=10^{-4}(L-L_{\min})$. Higher levels only lower the bound, so a
 settled instance needs no further stages.
+
+\subsection{Certificate reuse: walls and inner points}\label{sec:walls-method}
+Every certified instance is information about the \emph{same} convex set, so a
+batch can reuse it. For binary outcomes we work in correlator coordinates
+$y=(\langle A_x\rangle,\langle B_y\rangle,\langle A_xB_y\rangle)\in[-1,1]^m$
+($m=15$ for 3322). A Bell expression becomes $d_0+d\cdot y$, and the level-$k$
+set $Q_k$ is invariant under the relabelling group $G$ of parties, inputs and
+outputs, which acts by signed permutations ($|G|=4608$ for 3322).
+
+\paragraph{Walls (outer).} A certified bound $\beta$ on instance $(d_0,d)$
+gives a valid inequality $d\cdot y\le b$ on $Q_k$, with $b=\beta-d_0$ plus
+rounding slack, and so does every image $(Pd,b)$, $P\in G$. For a new
+direction $c$ and walls $C\in\mathbb{R}^{K\times m}$, $b\in\mathbb{R}^K$, any
+$\alpha\ge0$ gives
+\begin{equation}\label{eq:transfer}
+  \max_{y\in Q_k} c\cdot y\;\le\;U(c;\alpha)=b^\top\alpha+\|c-C^\top\alpha\|_1 ,
+\end{equation}
+since $c\cdot y=(c-C^\top\alpha)\cdot y+\alpha^\top Cy$ and $|y_j|\le1$. The
+best $\alpha$ solves a linear program, the \emph{transfer LP}, whose dual is
+$\max c\cdot y$ s.t.\ $Cy\le b$, $-1\le y\le1$. We use the $K$ wall images
+best aligned with $c$ (ranked in FP32 over the orbits) and evaluate
+$U(c;\alpha)$ in FP64 with a rigorous rounding bound. As with
+Proposition~\ref{prop:cert}, the bound is valid for \emph{any} $\alpha\ge0$:
+the LP solver affects only speed and tightness, never soundness.
+
+\paragraph{Inner points (lower bounds).} Each solved moment matrix is
+projected onto $\mathcal{A}$ and, if Cholesky cannot prove it PSD, mixed with
+a strictly feasible $\Gamma_0$. Its correlator vector, and all its orbit
+images, are then proven members of $Q_k$, and the best one gives a rigorous
+lower bound $l(c)$.
+
+\paragraph{Rules.} With $\epsilon=\delta$ as above, an instance is settled
+without an SDP if $U\le L+\epsilon$ (rule~1: no violation beyond $\epsilon$) or
+$l>L+\epsilon$ (rule~2: it violates, so it skips to the next level). The LP is
+run with $K=64,256,1024$ in turn, stopping as soon as rule~1 holds.
+
+\paragraph{Solving the transfer LP.} The LPs are skinny: $m=15$ columns and
+$K\le1024$ rows. A general solver call (HiGHS, MOSEK) is then dominated by
+setup overhead, so we use a dense \emph{dual simplex} on the $m$-row active
+set. It starts at the box vertex $y=\operatorname{sign}(c)$, whose
+multipliers $|c|$ are dual feasible. Each pivot brings in the most violated
+row, normalized by its norm, and keeps all multipliers non-negative; the
+inverse of the active set is updated by Sherman--Morrison and refactored
+every 25 pivots. Every iterate is therefore dual feasible, its cut multipliers
+form a valid $\alpha$, and $U(c;\alpha)$ is at most the current dual objective.
+This allows an \emph{early stop}: the solve ends as soon as the dual objective
+falls below the rule-1 target, without reaching the LP optimum. Degenerate
+cycling is cut off by an iteration cap, which still returns a valid $\alpha$.
 
 %======================================================================
 \section{Experimental setup}
@@ -548,6 +599,75 @@ noise floor; resolving the remaining gaps needs FP64 re-solves of the candidate
 instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 3322) for instances still undecided after level 2.
 
+\subsection{Certificate reuse and the transfer LP}\label{sec:walls}
+\paragraph{Setup.} 3322, level $1{+}AB$, the $\lambda=0.5$ family. 4352
+instances were solved with MOSEK (tol $10^{-9}$) and certified; 4096 form the
+library and 256 are held out. Of the held-out instances, 97.3\,\% are truly
+below $L+\epsilon$ and 2.7\,\% above. Library and test instances are screened
+with orbits; labels are checked against MOSEK.
+
+\paragraph{Settled fraction.} Table~\ref{tab:walls} shows that reuse settles
+half of the held-out instances without solving an SDP at $N=4096$, $K=1024$,
+with no wrong labels and no contradictions with the MOSEK values. Rule~2
+catches the same 2.3\,\% (of 2.7\,\% violating) at every size; rule~1 grows
+with the library and with $K$.
+
+\begin{table}[t]\centering\small
+\caption{Screening 256 held-out 3322 $1{+}AB$ instances with a library of $N$
+certified instances (orbits on; $K$ = largest cascade step). Wrong labels and
+contradictions are 0 in every cell. Settled fractions are identical for all
+six LP methods of Table~\ref{tab:lp}. Source: run log, label
+\texttt{replay-lp-methods} ($N=4096$); $N=1024$ from the same command, not in
+log.}
+\label{tab:walls}
+\begin{tabular}{ccccc}\toprule
+$N$ & $K$ & Rule 1 & Rule 2 & Median gap $U-l$\\\midrule
+\multirow{3}{*}{1024} & 64 & 21.9\,\% & 2.3\,\% & 0.253\\
+ & 256 & 32.8\,\% & 2.3\,\% & 0.088\\
+ & 1024 & 40.2\,\% & 2.3\,\% & 0.037\\\midrule
+\multirow{3}{*}{4096} & 64 & 28.9\,\% & 2.3\,\% & 0.134\\
+ & 256 & 41.8\,\% & 2.3\,\% & 0.023\\
+ & 1024 & 48.0\,\% & 2.3\,\% & 0.003\\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{LP solvers.} We recorded the 569 transfer LPs solved while screening
+the 256 test instances ($N=4096$, cascade $64,256,1024$) and solved each with
+six methods (Table~\ref{tab:lp}). All reach the same $U$ to within
+$\sci{1.4}{-9}$ relative, so the choice affects only time. At this size,
+HiGHS through SciPy costs about 7\,ms even for $64\times15$, and its
+interior-point method is slowest. MOSEK, called through its low-level task
+API, is $3\times$ faster at small $K$, and the simplex and interior-point
+methods are close. The dense dual simplex is $8$--$11\times$ faster than the
+previous default (HiGHS dual simplex) and is now the default; the numbers in
+Table~\ref{tab:lp} exclude its early stop, which saves more.
+
+\begin{table}[t]\centering\small
+\caption{Mean time per transfer LP (ms) on the 569 recorded LPs (250, 176 and
+143 with $K=64$, 256, 1024), laptop, one thread. HiGHS via SciPy
+\texttt{linprog} (presolve for $K\le256$); MOSEK via its task API, no
+presolve. Python 3.14, NumPy 2.3.5, SciPy 1.16.3, MOSEK 11.2.2. Source:
+exploratory script (not in log).}
+\label{tab:lp}
+\begin{tabular}{lccc}\toprule
+Method & $K=64$ & $K=256$ & $K=1024$\\\midrule
+HiGHS dual simplex (previous default) & 7.32 & 11.44 & 22.71\\
+HiGHS interior point & 10.30 & 18.04 & 50.61\\
+MOSEK primal simplex & 2.23 & 4.60 & 19.30\\
+MOSEK dual simplex & 1.99 & 4.83 & 15.14\\
+MOSEK interior point & 2.07 & 4.36 & 15.11\\
+Dense dual simplex (ours, default) & \textbf{0.92} & \textbf{1.41} & \textbf{2.02}\\\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{End-to-end time.} In the full replay, screening one instance took
+83--84\,ms with the dense dual simplex and 87--92\,ms with HiGHS dual simplex. The
+small difference is because JAX was not installed for this run, so the
+ranking of candidate walls ($|G|\,N\,m$ flops per instance) ran in NumPy and
+dominated. With the ranking batched in JAX (on a GPU it is nearly free) the
+LP is the main remaining per-instance cost. For comparison, MOSEK took
+98\,ms per instance per core to solve the SDP itself.
+
 %======================================================================
 \section{Limitations and threats to validity}
 %======================================================================
@@ -565,6 +685,9 @@ instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
   it fully rigorous).
 \item \textbf{Several tables are not in the run log} (exploratory scripts);
   they will be re-run through the logged harness before publication.
+\item \textbf{Certificate reuse} is measured on one family ($\lambda=0.5$,
+  3322, $1{+}AB$) with one held-out set of 256, on a laptop without JAX; the
+  per-LP solver timings (Table~\ref{tab:lp}) are not yet in the run log.
 \item \textbf{Novelty claims} rest on a literature review still in progress.
 \end{itemize}
 
@@ -580,6 +703,9 @@ instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 \item Census: a final FP64 stage, the $\lambda$ family, and a full $\lambda$
   sweep at scale.
 \item Batched certification (currently about 30\,\% of time on easy cases).
+\item Certificate reuse in the census: screen each stage's queue against the
+  walls of instances already certified; run the dense dual simplex batched in
+  JAX next to the wall ranking; measure on other families and on GPU.
 \end{enumerate}
 
 \appendix
@@ -590,6 +716,9 @@ python -m batchnpa.bench.run --family i3322 --level 1+AB --batch 256 --repeats 5
 python -m batchnpa.bench.sweep --preset quick --devices all --log --label <tag>
 python -m batchnpa.bench.census --scenario 3322 --n 4096 --cpu-devices auto \
        --devices all --log --label <tag>
+python -m batchnpa.bench.replay --sizes 4096 --orbits 1 --K 64,256,1024 \
+       --lp dsimplex,highs-ds,highs-ipm,mosek-primal,mosek-dual,mosek-ipm \
+       --log --label replay-lp-methods
 modal run bench_remote/modal_app.py --gpu T4 --preset quick
 \end{verbatim}
 
