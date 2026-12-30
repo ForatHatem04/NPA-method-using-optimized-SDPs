@@ -119,3 +119,20 @@ def test_auto_slots():
     ms = build_moment_structure(I3322_SCENARIO, "1+AB")
     s = BatchedADMM(ms, ADMMSettings(slots="auto"), dtype=jnp.float64)
     assert s.padded_size(64) == 64 and s.padded_size(1024) == 256
+
+
+def test_verified_lam_max_bound():
+    """The Cholesky proof never certifies a value below lambda_max, and succeeds just above."""
+    from batchnpa.certify.bounds import _lam_max_ub, _verified_lam_max_ub
+    rng = np.random.default_rng(3)
+    for n in (7, 28, 52):
+        A = rng.standard_normal((64, n, n))
+        Y = (A + A.transpose(0, 2, 1)) / 2
+        lam = np.linalg.eigvalsh(Y)[:, -1]
+        assert np.all(np.isinf(_verified_lam_max_ub(Y, lam - 1e-6)))     # tI - Y indefinite
+        for off in (-1e-13, 0.0, 1e-12):                                 # at the rounding level
+            ub = _verified_lam_max_ub(Y, lam + off)
+            f = np.isfinite(ub)
+            assert np.all(ub[f] >= lam[f])
+        l2, ub = _lam_max_ub(Y)
+        assert np.all(np.isfinite(ub)) and np.all(ub >= lam) and np.all(ub - lam < 1e-9)

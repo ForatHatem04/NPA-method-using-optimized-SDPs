@@ -17,20 +17,23 @@ This holds for any Y; ADMM only makes it tight.  We take Y = rho * U, shift it
 so the free-group sums of C - Y vanish (making r_k ~ 0), and then bound every
 floating-point step:
 
-  * lambda_max(Y): LAPACK eigvalsh is backward stable, so the computed value is
-    an eigenvalue of Y + E with ||E||_2 <= p(n) eps ||Y||_2.  We use
-    p(n) = EIG_SAFETY * n against ||Y||_F >= ||Y||_2 (Weyl).
+  * lambda_max(Y): verified, not estimated. With t slightly above LAPACK's
+    lambda_max, a floating-point Cholesky of fl(t I - Y) that runs to completion
+    proves lambda_max(Y) <= t + gamma_{n+1} ||R||_F^2 + eps max|A_ii| (Higham,
+    Thm 10.3; the same argument as Rump's isspd). See _verified_lam_max_ub.
   * sums: each length-m sum has error <= m eps sum|terms|; we bound with
     m = n^2.
 
 Robustness: an instance whose dual matrix is not finite (e.g. a diverged
 low-precision iterate) gets bound = +inf (trivially valid, never "settles"
 anything) and ok = False. If LAPACK's eigvalsh fails to converge on a finite
-matrix, lambda_max is replaced by the Gershgorin bound max_i sum_j |Y_ij|
-(inflated by n eps for rounding), which is a valid, looser upper bound.
+matrix, or the Cholesky proof fails after 8 growing shifts, lambda_max is replaced
+by the Gershgorin bound max_i sum_j |Y_ij| (inflated by n eps for rounding), a
+valid, looser upper bound.
 
-The result upper-bounds the quantum value of the Bell expression.  (It is a
-backward-error bound, not interval arithmetic; see README for the caveat.)
+The result upper-bounds the quantum value of the Bell expression. Every step is a
+rigorous floating-point error bound (round to nearest, no directed rounding needed);
+the assumptions are IEEE binary64 arithmetic and a correctly rounded sqrt.
 """
 from __future__ import annotations
 
@@ -84,13 +87,39 @@ def certify_instance(ms: MomentStructure, C: np.ndarray, offset: float,
     lam, lam_ub = float(lam[0]), float(lam_ub[0])
     trace_term = n * max(0.0, lam_ub)
 
-    # Rounding in the group sums and in assembling the bound itself.
-    sum_slack = (n * n) * EPS * float(absD.sum())
-    total = dual_value + eq_residual + trace_term + sum_slack
-    final_slack = 4 * EPS * (abs(dual_value) + eq_residual + trace_term + sum_slack + abs(offset))
-    bound = total + final_slack
+    fixed_abs = float(abs(offset) + np.sum(np.abs(ms.fixed_vals[~free] * r[~free])))
+    bound = float(_assemble(np.array([dual_value]), np.array([eq_residual]),
+                            np.array([trace_term]), np.array([float(absD.sum())]),
+                            np.array([fixed_abs]), n, G)[0])
     return Certificate(bound=bound, dual_value=dual_value, lam_max=lam,
                        eq_residual=eq_residual, correction=bound - dual_value)
+
+
+def _assemble(dual_value, eq_residual, trace_term, absD_total, fixed_abs, n: int, G: int):
+    """Upper bound on the exact value of dual_value + eq_residual + trace_term, where the
+    inputs are floating-point results (Higham gamma bounds, u = eps / 2, round to nearest;
+    gamma_k = k u / (1 - k u) <= 2 k u = k eps for k u <= 1/2):
+
+      * r_g: each D_ij = fl(C_ij - Y_ij) has relative error <= u, and each group sum has
+        at most n^2 terms, so |r_g - exact r_g| <= gamma_{n^2 + 1} sum_g |D|. The fixed
+        values satisfy |v_g| <= 1, so the total effect on sum v_g r_g + sum |r_k| is
+        <= n^2 eps sum |D| (sum_slack).
+      * dual_value = offset + sum_fixed v_g r_g (<= G + 1 terms) and eq_residual =
+        sum_free |r_k| (<= G terms): error <= gamma_{G+1} (fixed_abs + eq_residual), with
+        fixed_abs = |offset| + sum |v_g r_g| (sums_slack, (G + 2) eps).
+      * trace_term = n * lambda_ub: relative error <= u.
+      * assembling the five terms: error <= gamma_4 times the sum of their magnitudes;
+        final_slack = 8 eps covers that and the trace product.
+    The slack terms are themselves floating-point values with relative error << 1e-6, so
+    they are inflated by (1 + 1e-6); the final addition is rounded up by two ulps."""
+    up = 1 + 1e-6
+    sum_slack = (n * n) * EPS * absD_total * up
+    sums_slack = (G + 2) * EPS * (fixed_abs + eq_residual) * up
+    total = dual_value + eq_residual + trace_term + sum_slack + sums_slack
+    final_slack = 8 * EPS * (np.abs(dual_value) + eq_residual + trace_term + sum_slack
+                             + sums_slack) * up
+    bound = np.asarray(total + final_slack, dtype=np.float64)
+    return np.nextafter(np.nextafter(bound, np.inf), np.inf)
 
 
 def _gershgorin_ub(Y: np.ndarray) -> np.ndarray:
@@ -99,28 +128,99 @@ def _gershgorin_ub(Y: np.ndarray) -> np.ndarray:
     return np.abs(Y).sum(axis=-1).max(axis=-1) * (1 + 2 * n * EPS)
 
 
+def _cholesky_ok(A: np.ndarray):
+    """Batched floating-point Cholesky (right-looking, plain NumPy, so every entry is
+    the textbook inner-product formula; the order of summation is irrelevant to the
+    bound below). Returns (ok (B,), ||R||_F^2 (B,)) ; ok is False where a pivot is not
+    positive (the factorization did not run to completion)."""
+    A = A.copy()
+    B, n, _ = A.shape
+    ok = np.ones(B, bool)
+    fro2 = np.zeros(B)
+    for j in range(n):
+        d = A[:, j, j]
+        ok &= d > 0
+        rjj = np.sqrt(np.where(d > 0, d, 1.0))
+        row = A[:, j, j + 1:] / rjj[:, None]                      # r_{j,k}, k > j
+        A[:, j + 1:, j + 1:] -= row[:, :, None] * row[:, None, :]  # trailing update
+        fro2 += rjj * rjj + (row * row).sum(axis=1)
+    return ok, fro2
+
+
+def _verified_lam_max_ub(Y: np.ndarray, t: np.ndarray):
+    """Rigorous upper bound on lambda_max(Y) for each (B, n, n) symmetric float Y, from a
+    successful Cholesky of fl(t I - Y); +inf where the factorization fails.
+
+    Higham, Accuracy and Stability of Numerical Algorithms (2nd ed.), Thm 10.3: if
+    Cholesky runs to completion on symmetric A, the computed R satisfies
+    R^T R = A + dA, |dA| <= gamma_{n+1} |R^T||R|, gamma_k = k u / (1 - k u), u = eps/2
+    (any order of the inner products; no underflow). R^T R is PSD, so
+    lambda_min(A) >= -||dA||_2 >= -gamma_{n+1} || |R| ||_2^2 >= -gamma_{n+1} ||R||_F^2.
+    A = fl(t I - Y) differs from t I - Y only on the diagonal, by at most eps |A_ii|.
+    Hence lambda_max(Y) = t - lambda_min(t I - Y)
+                        <= t + gamma_{n+1} ||R||_F^2 + eps max_i |A_ii|.
+    The slack terms are computed in floating point with relative error << 1e-6, so
+    they are inflated by (1 + 1e-6); an absolute 1e-290 * n^2 covers underflow."""
+    B, n, _ = Y.shape
+    A = -Y.copy()
+    ii = np.arange(n)
+    A[:, ii, ii] += t[:, None]
+    ok, fro2 = _cholesky_ok(A)
+    u = EPS / 2
+    gamma = (n + 1) * u / (1 - (n + 1) * u)
+    slack = (gamma * fro2 + EPS * np.abs(A[:, ii, ii]).max(axis=1)) * (1 + 1e-6) + 1e-290 * n * n
+    ub = np.where(ok, t + slack, np.inf)
+    return ub * (1 + np.sign(ub) * 2 * EPS)   # rounding of the final addition
+
+
 def _lam_max_ub(Y: np.ndarray):
     """(computed lambda_max, rigorous upper bound) for each finite symmetric (B, n, n) Y.
 
-    Batched LAPACK first; if it fails, per instance, with the Gershgorin bound for any
-    instance LAPACK cannot handle."""
-    n = Y.shape[-1]
+    The computed lambda_max comes from LAPACK (reported only). The bound is verified
+    (_verified_lam_max_ub): shift t = lambda_max + delta, prove t I - Y positive
+    definite by a floating-point Cholesky, growing delta where the proof fails; the
+    Gershgorin bound (rigorous) is the last resort."""
+    B, n = Y.shape[0], Y.shape[-1]
     fro = np.sqrt((Y * Y).sum(axis=(-2, -1)))
+    lam = np.full(B, np.nan)
     try:
         lam = np.linalg.eigvalsh(Y)[:, -1]
-        return lam, lam + EIG_SAFETY * n * EPS * fro
     except np.linalg.LinAlgError:
-        pass
-    lam = np.empty(Y.shape[0])
-    ub = np.empty(Y.shape[0])
-    for i in range(Y.shape[0]):
-        try:
-            lam[i] = np.linalg.eigvalsh(Y[i])[-1]
-            ub[i] = lam[i] + EIG_SAFETY * n * EPS * fro[i]
-        except np.linalg.LinAlgError:
-            ub[i] = _gershgorin_ub(Y[i:i + 1])[0]
-            lam[i] = ub[i]
+        for i in range(B):
+            try:
+                lam[i] = np.linalg.eigvalsh(Y[i])[-1]
+            except np.linalg.LinAlgError:
+                pass
+    gersh = _gershgorin_ub(Y)
+    lam = np.where(np.isfinite(lam), lam, gersh)
+    ub = np.full(B, np.inf)
+    todo = np.arange(B)
+    delta = EIG_SAFETY * (n + 1) * EPS * (fro + 1e-300)
+    for _ in range(8):   # the first try succeeds unless lambda_max is badly computed
+        if todo.size == 0:
+            break
+        ub[todo] = _verified_lam_max_ub(Y[todo], lam[todo] + delta[todo])
+        todo = todo[~np.isfinite(ub[todo])]
+        delta[todo] *= 16
+    ub = np.fmin(ub, gersh)
     return lam, ub
+
+
+def shifted_dual(ms: MomentStructure, C: np.ndarray, Y0: np.ndarray) -> np.ndarray:
+    """(B, n, n) symmetric float Y actually certified by _certify_chunk: Y0 symmetrized,
+    then shifted on each free group so that the group sums of C - Y vanish (up to
+    rounding). The certificate is valid for this exact floating-point Y."""
+    B, n = C.shape[0], ms.n
+    G, flat = ms.G, ms.cls.ravel()
+    idx = (np.arange(B)[:, None] * G + flat[None, :]).ravel()
+    gsum = lambda A: np.bincount(idx, weights=A.ravel(), minlength=B * G).reshape(B, G)
+    cnt = ms.counts.astype(np.float64)
+    free = ~ms.fixed_mask
+    Cf = np.asarray(C, dtype=np.float64).reshape(B, n * n)
+    Y0 = np.asarray(Y0, dtype=np.float64)
+    Yf = (0.5 * (Y0 + np.swapaxes(Y0, -1, -2))).reshape(B, n * n)
+    shift = np.where(free, gsum(Cf) / cnt - gsum(Yf) / cnt, 0.0)   # (B, G)
+    return (Yf + shift[:, flat]).reshape(B, n, n)
 
 
 def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray) -> dict:
@@ -152,10 +252,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     free = ~ms.fixed_mask
 
     Cf = np.asarray(C, dtype=np.float64).reshape(B, n * n)
-    Y0 = 0.5 * (Y0 + np.swapaxes(Y0, -1, -2))
-    Yf = Y0.reshape(B, n * n)
-    shift = np.where(free, gsum(Cf) / cnt - gsum(Yf) / cnt, 0.0)   # (B, G)
-    Yf = Yf + shift[:, flat]
+    Yf = shifted_dual(ms, C, Y0).reshape(B, n * n)
     D = Cf - Yf
     r = gsum(D)
     absD_total = np.abs(D).sum(axis=1)
@@ -165,11 +262,8 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     Y = Yf.reshape(B, n, n)
     lam, lam_ub = _lam_max_ub(Y)
     trace_term = n * np.maximum(0.0, lam_ub)
-    sum_slack = (n * n) * EPS * absD_total
-    total = dual_value + eq_residual + trace_term + sum_slack
-    final_slack = 4 * EPS * (np.abs(dual_value) + eq_residual + trace_term + sum_slack
-                             + np.abs(offset))
-    bound = total + final_slack
+    fixed_abs = np.abs(np.asarray(offset, dtype=np.float64)) + np.abs(r[:, ~free]) @ np.abs(ms.fixed_vals[~free])
+    bound = _assemble(dual_value, eq_residual, trace_term, absD_total, fixed_abs, n, G)
     return {"bound": bound, "dual_value": dual_value, "lam_max": lam,
             "eq_residual": eq_residual, "correction": bound - dual_value, "ok": np.ones(B, bool)}
 
