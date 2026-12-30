@@ -226,3 +226,10 @@ cores, same instances and tolerance; instances/s vs n; a regime map, not a speed
   conventions must be reconciled before any comparison.
 - 2026-12-30: Phase 3 smoke (66 instances) passes the gate: certified U − β_MOSEK median
   4.8e-8, all valid; FP64 eigh at tol 1e-9 is slow (24 % hit 100k iterations).
+- 2026-12-30 (user decisions): Phase 3 passed on the sound rule (both rules reported);
+  summary committed under results/pasc27/summary/. Headline = two-sided atlas (Phases 6–7),
+  masked batching the enabling method. Phase 4 becomes: (i) certified I3322 lattice rerun
+  as a timing benchmark only; (ii) one-day branch-and-bound test on (4,4,2,2), 3
+  inequalities at k = 20 (prune a branch (In, Free) when its bound beta_{In ∪ Free} >= the
+  best certified upper bound so far). First step: reconcile I3322 NPA2 (ours 0.2509397 vs
+  Flora 0.25102173) — done, see HISTORY; cause not in the SDP definition; then stop.

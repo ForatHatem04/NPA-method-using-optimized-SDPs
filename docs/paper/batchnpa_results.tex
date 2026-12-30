@@ -779,8 +779,14 @@ story from raw throughput to three methods, each certified:
   per-instance row mask gives a different relaxation per instance in one batch.
   Application: the exact moment-selection landscape of I3322, i.e.\ certified
   bounds for every subset of the 21 level-2 words added to NPA level~1, reduced
-  by the symmetry of I3322 (order 8 in $G$). This is ground truth for heuristic
-  moment selection~\cite{flora2026}.
+  by the symmetry of I3322 (order 8 in $G$). Flora et al.~\cite{flora2026}
+  already enumerated all $2^{21}$ subsets for I3322, so we use the lattice as a
+  certified timing benchmark, and test branch and bound on their (4,4,2,2) study,
+  which has no ground truth. Note: for I3322 we obtain $0.2509397$ at level~2
+  (MOSEK and Clarabel agree; our level~3, $0.2508756$, matches the published
+  $0.25087556$~\cite{pal2010}), while~\cite{flora2026} report $0.25102173$; the
+  difference is not explained by the word set, the operator identities, the
+  form of the inequality or their solver tolerance.
 \item \textbf{Two-sided certified census.} Walls (outer) and explicit quantum
   strategies from a batched see-saw (inner), both reused across instances, with
   the box residual of the transfer LP replaced by the no-signalling polytope and

@@ -883,6 +883,34 @@ study (40 candidates, 171 inequalities) has no ground truth. They report NPA2 = 
 for I3322 (correlator form) against our L2 = 0.2509398: conventions to reconcile. Waiting for
 a decision on the Phase 4 target (see `docs/PLAN_PASC27.md`).
 
+### 2026-12-30 · I3322 level-2 value: ours 0.2509397 vs Flora et al. 0.25102173
+
+Decision (user): Phase 3 passed on the sound rule; the headline is the two-sided atlas
+(Phases 6–7) with masked batching as the enabling method. First, reconcile the I3322 NPA2
+values. Findings:
+
+| Check | Result |
+|---|---|
+| Our values, MOSEK tol 1e-10 | L1 0.3750000, 1+AB 0.2514709, **L2 0.2509397**, L3 0.2508756 |
+| L2 with Clarabel tol 1e-10 | 0.2509397 (agrees to 2e-10) |
+| Published (Pál & Vértesi 2010, arXiv:1006.3032, verbatim) | level 3: 0.25087556; level 4: 0.25087538 — our L3 agrees to 3e-8 |
+| Flora et al. NPA1 (verbatim) | 0.37500001 — agrees with ours |
+| Their eq. (18) objective built in our code | identical values at every level (it is our I3322 with A0↔A1, B0↔B1) |
+| Their construction (code read: `bell/bell_logic.py`, `bell_sdp.py`) | projectors, idempotence, orthogonality, Alice–Bob commutation, real symmetric, w ~ w† identified: the same SDP as ours; 21 candidate words = ours |
+| Their formulation (one variable per moment, M = reshape(A y)) with MOSEK at their default tol 1e-6 | 0.2509425 (tol 1e-8: 0.2509398) |
+| Our L2 with MOSEK tol 1e-6 | 0.2509538 |
+| L2 without the reversed AA/BB words (22 rows) | 0.2513864 |
+| L2 without identifying ⟨w⟩ and ⟨w†⟩ | 0.2606297 |
+
+**Conclusion.** Our L2 value is right: two solvers agree, L1 matches theirs, and L3 matches
+the published level-3 value. Flora et al.'s 0.25102173 is 8.2e-5 above it. It is not
+explained by the word set, the projector/commutation identities, the CG↔correlator mapping,
+their formulation, or their default MOSEK tolerance (1e-6 gives at most 1.4e-5). No
+published level-2 value was obtained verbatim (the NPA 2008 table came back only as a
+model summary, 0.25091, unconfirmed). The remaining candidates are in their actual run
+(a different word list than the one derived by reading `_word_sort_key`, a different
+objective than eq. 18, or a misprint), which only running their code can settle.
+
 ---
 
 ## Open issues
