@@ -578,7 +578,7 @@ class BatchedADMM:
             return jax.device_put(x, NamedSharding(self._mesh, P()))
         return self._put(x)
 
-    def solve(self, C, offset=None, on_final=None, target=None, mask=None) -> ADMMResult:
+    def solve(self, C, offset=None, on_final=None, target=None, mask=None, init=None) -> ADMMResult:
         """Solve a batch. on_final(ids, Y, C_ids, offset_ids), if given, is called as soon
         as instances are final (converged, or out of iterations with no fallback left),
         with their FP64 dual matrices Y = scale * rho * U; see solve_certify.
@@ -587,7 +587,11 @@ class BatchedADMM:
         as its certified bound is <= target (e.g. the census threshold L + delta).
 
         mask: (B, n) bool row sets, required iff the solver is masked; on_final then gets
-        the instances' masks as a fifth argument (certify with certify_batch(mask=...))."""
+        the instances' masks as a fifth argument (certify with certify_batch(mask=...)).
+
+        init: optional warm start, a dict of (B, n, n) "X", "Z", "U" and (B,) "rho",
+        "iters" in the solver's scaled variables (as returned for an earlier solve of the
+        same objectives); None (default) starts from zero."""
         st = self.settings
         C_np = np.asarray(C, dtype=np.float64)
         B = C_np.shape[0]
@@ -653,7 +657,7 @@ class BatchedADMM:
         t0 = time.perf_counter()
         self._extra_compile_s = 0.0
         try:
-            out = self._run_repacking(Cs, None, hook_main)
+            out = self._run_repacking(Cs, init, hook_main)
             conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
             evicted = np.zeros(B, bool)
             rescue_s, rescue_failed = 0.0, 0
@@ -762,7 +766,8 @@ class BatchedADMM:
             return stop & np.isfinite(bound)
         return check
 
-    def solve_certify(self, C, offset=None, workers: int | None = None, target=None, mask=None):
+    def solve_certify(self, C, offset=None, workers: int | None = None, target=None, mask=None,
+                      init=None):
         """Solve and certify with overlap: final instances are certified on CPU threads
         while the device keeps solving the rest (pipelining).
 
@@ -788,7 +793,7 @@ class BatchedADMM:
 
         t0 = time.perf_counter()
         res = self.solve(C, offset, on_final=lambda *a: futures.append(pool.submit(job, *a)),
-                         target=target, mask=mask)
+                         target=target, mask=mask, init=init)
         t1 = time.perf_counter()
         for f in futures:
             f.result()

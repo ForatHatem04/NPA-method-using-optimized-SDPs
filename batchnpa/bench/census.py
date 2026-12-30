@@ -34,6 +34,12 @@ chunk; an instance it settles (bound <= L + delta) skips every stage. Chunk j is
 screened against the walls of chunks <= j - 2 (j - 1 is still being solved), at most
 --walls-max walls.
 
+In-place escalation (--escalate inplace, PASC27 Phase 5): the 1+AB stage runs as a
+masked solve on the level-2 template (rows of 1+AB only), and the instances it leaves
+undecided go on to level 2 in the same template by flipping their mask bits, warm
+started from their 1+AB iterate (new entries from the equality groups or Gamma0 = I,
+new dual entries 0; --escalate-rho reset or keep). The default is the staged pipeline.
+
 Families: "full" (Gaussian coefficients on the full probability table) or
 "mixed" (correlators + lam x marginals, binary outcomes; lam = 0 is XOR games).
 Every stage uses compaction with --slots device slots.
@@ -124,31 +130,46 @@ class StageRunner:
             self._ms[level] = build_moment_structure(self.sc, level)
         return self._ms[level]
 
-    def run(self, name, level, st, cg, workers=None, dtype=None, target=None):
+    def run(self, name, level, st, cg, workers=None, dtype=None, target=None,
+            template=None, mask=None, init=None):
+        """One ADMM stage. With `template` (a level containing `level`), the stage runs as a
+        masked solve on the template's moment structure with row sets `mask` (B, n), warm
+        started from `init` if given, and the result carries the final solver state
+        ("state") for in-place escalation."""
         import jax.numpy as jnp
         from ..builder import objective_matrices
         from ..solvers.admm_jax import BatchedADMM
 
-        ms = self.ms(level)
+        masked = template is not None
+        ms = self.ms(template if masked else level)
         C, off = objective_matrices(ms, cg)
         B = len(cg)
         P = _bucket(B)
         if P > B:  # pad with copies of instance 0; discarded afterwards
-            C = np.concatenate([C, np.repeat(C[:1], P - B, 0)])
-            off = np.concatenate([off, np.repeat(off[:1], P - B)])
+            pad = lambda a: np.concatenate([a, np.repeat(a[:1], P - B, 0)])
+            C, off = pad(C), pad(off)
             if target is not None:
-                target = np.concatenate([target, np.repeat(target[:1], P - B)])
+                target = pad(target)
+            if mask is not None:
+                mask = pad(mask)
+            if init is not None:
+                init = {k: pad(v) for k, v in init.items()}
         dtype = dtype or self.dtype
-        key = (name, level, dtype)
+        key = (name, template if masked else level, dtype, masked)
         if key not in self._solvers:
             self._solvers[key] = BatchedADMM(ms, st, dtype=getattr(jnp, dtype),
-                                             devices=self.devices)
-        res, cert, timing = self._solvers[key].solve_certify(C, off, workers=workers, target=target)
-        return {"bound": cert["bound"][:B], "iters": res.iters[:B], "converged": res.converged[:B],
-                "cert_stopped": int(res.stopped_early[:B].sum()),
-                "solve_s": res.solve_time, "compile_s": res.compile_time,
-                "certify_s": timing["tail_s"],  # certification time NOT hidden behind the solve
-                "padded_to": P}
+                                             devices=self.devices, masked=masked)
+        res, cert, timing = self._solvers[key].solve_certify(C, off, workers=workers, target=target,
+                                                             mask=mask, init=init)
+        r = {"bound": cert["bound"][:B], "iters": res.iters[:B], "converged": res.converged[:B],
+             "cert_stopped": int(res.stopped_early[:B].sum()),
+             "solve_s": res.solve_time, "compile_s": res.compile_time,
+             "certify_s": timing["tail_s"],  # certification time NOT hidden behind the solve
+             "padded_to": P}
+        if masked:
+            r["state"] = {"X": res.X[:B], "Z": res.Z[:B], "U": res.U[:B], "rho": res.rho[:B]}
+            r["rho0"] = self._solvers[key].settings.rho0
+        return r
 
 
 def main(argv=None):
@@ -192,6 +213,12 @@ def main(argv=None):
     p.add_argument("--walls-max", type=int, default=16384, help="largest wall library")
     p.add_argument("--wall-workers", type=int, default=4, help="processes for the wall LPs")
     p.add_argument("--wall-K", default="64,256,1024", help="cut counts of the LP cascade")
+    p.add_argument("--escalate", default="staged", choices=["staged", "inplace"],
+                   help="inplace: run the 1+AB stage as a mask on the level-2 template and move "
+                        "its undecided instances to level 2 by flipping mask bits, keeping their "
+                        "iterate (needs consecutive levels 1+AB,2)")
+    p.add_argument("--escalate-rho", default="reset", choices=["reset", "keep"],
+                   help="inplace escalation: reset rho (dual kept) or keep each instance's rho")
     p.add_argument("--resume", action="store_true",
                    help="continue from the checkpoint of an interrupted run with the same settings")
     p.add_argument("--log", nargs="?", const="", default=None, metavar="PATH")
@@ -209,6 +236,12 @@ def main(argv=None):
 
     sc = Scenario(*SCEN[args.scenario])
     levels = args.levels.split(",")
+    inplace = args.escalate == "inplace"
+    if inplace:
+        if "1+AB" not in levels or levels[levels.index("1+AB") + 1:levels.index("1+AB") + 2] != ["2"]:
+            raise SystemExit("--escalate inplace needs consecutive levels 1+AB,2")
+        if args.resume:
+            raise SystemExit("--escalate inplace does not support --resume")
     cev = args.cert_every or None
     screen_st = ADMMSettings(tol=args.tol, max_iter=args.screen_iters, slots=args.slots, cert_every=cev,
                              psd_projection="poly-half", poly_dtype="float16")
@@ -332,6 +365,7 @@ def main(argv=None):
         out["local"][sl], out["local_min"][sl] = L, Lmin
         delta = args.delta_rel * (L - Lmin)
         active = np.ones(m, bool)
+        esc = None   # in-place escalation: L1+AB state of this chunk
         if args.walls:
             s = stats["walls"]
             s["instances"] += m
@@ -355,6 +389,27 @@ def main(argv=None):
                 r = runner.run_ipm(name, level, cg[idx], args.polish_solver, args.polish_tol,
                                    polish_workers)
                 stats[name]["failed"] = stats[name].get("failed", 0) + r["failed"]
+            elif inplace and name in ("L1+AB", "L2"):
+                from ..builder.masks import escalate_state, level_mask
+                ms2 = runner.ms("2")
+                m_ab = np.broadcast_to(level_mask(ms2, "1+AB"), (idx.size, ms2.n)).copy()
+                m_2 = np.ones((idx.size, ms2.n), bool)
+                if name == "L1+AB":
+                    r = runner.run(name, level, st, cg[idx], workers=args.workers,
+                                   target=L[idx] + delta[idx], template="2", mask=m_ab)
+                    esc = {"idx": idx, "state": r["state"], "rho0": r["rho0"]}
+                else:
+                    init = None
+                    if esc is not None:   # instances undecided after L1+AB keep their iterate
+                        pos = {int(i): j for j, i in enumerate(esc["idx"])}
+                        sel = np.array([pos.get(int(i), -1) for i in idx])
+                        if (sel >= 0).all():
+                            init = escalate_state(ms2, {k: v[sel] for k, v in esc["state"].items()},
+                                                  m_ab, m_2, args.escalate_rho, esc["rho0"])
+                    r = runner.run(name, level, st, cg[idx], workers=args.workers,
+                                   target=L[idx] + delta[idx], template="2", mask=m_2, init=init)
+                    stats[name]["warm_started"] = stats[name].get("warm_started", 0) + (
+                        int(idx.size) if init is not None else 0)
             else:
                 r = runner.run(name, level, st, cg[idx], workers=args.workers,
                                dtype=stage_dtype.get(name), target=L[idx] + delta[idx])

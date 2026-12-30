@@ -66,3 +66,44 @@ def restrict(template: MomentStructure, rows) -> MomentStructure:
     rows = np.flatnonzero(rows) if np.asarray(rows).dtype == bool else np.asarray(rows)
     words: List = [template.words[i] for i in rows]
     return build_from_words(template.scenario, words, level=f"{template.level}[{len(words)} rows]")
+
+
+def escalate_state(template: MomentStructure, state: dict, old_mask: np.ndarray,
+                   new_mask: np.ndarray, rho_mode: str = "reset", rho0: float = 1.0) -> dict:
+    """Warm start for in-place escalation (old_mask ⊆ new_mask, same template): keep the
+    iterate on the old rows and fill the new entries of X and Z, those of the new S×S block
+    outside the old one, from the equality groups where the old block determines them (the
+    group's mean over its entries inside the old block), else from Gamma0 = I. New dual
+    entries U are 0. rho_mode "keep" keeps each instance's rho; "reset" sets rho0 and
+    rescales U so that the dual matrix Y ∝ rho * U is unchanged.
+
+    state: dict of (B, n, n) "X", "Z", "U" and (B,) "rho" (solver-scaled, as returned by a
+    masked solve); returns a new dict (iters reset to 0) for BatchedADMM.solve(init=...)."""
+    old_mask = np.asarray(old_mask, bool)
+    new_mask = np.asarray(new_mask, bool)
+    if np.any(old_mask & ~new_mask):
+        raise ValueError("the new mask must contain the old one")
+    X, Z, U = (np.array(state[k], dtype=np.float64) for k in ("X", "Z", "U"))
+    rho = np.array(state["rho"], dtype=np.float64)
+    B, n = old_mask.shape
+    G, cls = template.G, template.cls
+    inside = old_mask[:, :, None] & old_mask[:, None, :]
+    new = new_mask[:, :, None] & new_mask[:, None, :] & ~inside
+    idx = (np.arange(B)[:, None, None] * G + cls[None]).ravel()
+    w = inside.ravel().astype(np.float64)
+    cnt = np.bincount(idx, w, B * G).reshape(B, G)
+    eye = np.broadcast_to(np.eye(n), (B, n, n))
+    for A in (X, Z):
+        sums = np.bincount(idx, (A * inside).ravel(), B * G).reshape(B, G)
+        mean = np.divide(sums, cnt, out=np.zeros_like(sums), where=cnt > 0)
+        fill = np.take_along_axis(mean, np.broadcast_to(cls.ravel(), (B, n * n)), 1).reshape(B, n, n)
+        det = np.take_along_axis(cnt, np.broadcast_to(cls.ravel(), (B, n * n)), 1).reshape(B, n, n) > 0
+        A[new & det] = fill[new & det]
+        A[new & ~det] = eye[new & ~det]
+    U[new] = 0.0
+    if rho_mode == "reset":
+        U *= (rho / rho0)[:, None, None]
+        rho = np.full(B, rho0)
+    elif rho_mode != "keep":
+        raise ValueError("rho_mode must be 'reset' or 'keep'")
+    return {"X": X, "Z": Z, "U": U, "rho": rho, "iters": np.zeros(B, np.int32)}
