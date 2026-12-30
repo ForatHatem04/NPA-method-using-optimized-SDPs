@@ -729,17 +729,26 @@ LP is the main remaining per-instance cost. For comparison, MOSEK took
 \subsection{Masked batching against MOSEK}\label{sec:masked}
 We drew 1600 row subsets of the 21 level-2 words added to NPA level~1 (3322):
 1000 with the I3322 objective and 200 for each of three random expressions,
-stratified over $k=0,\dots,21$ added words. Each was solved by MOSEK (tol
-$10^{-9}$) as a stand-alone SDP on its rows, and all 1600 together in one masked
-FP64 batch on the level-2 template. The certified bound exceeds MOSEK's value by
+stratified over $k=0,\dots,21$ added words. Each was solved by MOSEK~11.2
+(interior point, one thread, \texttt{INTPNT\_CO\_TOL\_REL\_GAP} $=$
+\texttt{INTPNT\_CO\_TOL\_PFEAS} $=$ \texttt{INTPNT\_CO\_TOL\_DFEAS} $=10^{-9}$,
+through CVXPY) as a stand-alone SDP on its rows, and all 1600 together in one
+masked FP64 batch on the level-2 template (\texttt{eigh}, tol $10^{-8}$, at most
+30\,000 iterations). We check validity by two rules. The \emph{tolerance rule}
+requires $U\ge\beta_{\mathrm{MOSEK}}-10^{-9}\max(1,|\beta_{\mathrm{MOSEK}}|)$; it
+holds for 1577 of 1600 instances. The \emph{sound rule} requires $U$ to be at least
+the objective of MOSEK's primal point made exactly feasible (a rigorous lower
+bound on the subset relaxation); it holds for all 1600, with a minimum margin of
+$1.5\times10^{-8}$. The certified bound exceeds MOSEK's value by
 a median $3.3\times10^{-7}$ (maximum $2.3\times10^{-4}$, from instances still
-unconverged after 30\,000 iterations). In 23 instances the certified bound lies
-below MOSEK's value, by at most $2\times10^{-8}$ at $|\beta|\approx9$. These are
+unconverged after 30\,000 iterations). In the 23 instances that fail the
+tolerance rule, the certified bound lies below MOSEK's value, by at most $2\times10^{-8}$ at $|\beta|\approx9$. These are
 MOSEK overshooting: its primal point violates the constraints by about $10^{-9}$,
 and once made exactly feasible (group means, then mixing with $\Gamma_0$ under a
 proven $\lambda_{\min}$ bound) its objective lies below our certified bound for
 all 1600 instances. In 5 of the 23, MOSEK's value even exceeds the rigorous bound
-we obtain by certifying MOSEK's own dual. Source: run log, run \texttt{99b5aae8385b}.
+we obtain by certifying MOSEK's own dual. Source: run log, run \texttt{99b5aae8385b};
+per-instance data in \texttt{results/pasc27/summary/}.
 
 \section{Limitations and threats to validity}
 %======================================================================

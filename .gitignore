@@ -27,7 +27,10 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
-results/
+results/*
+!results/pasc27/
+results/pasc27/*
+!results/pasc27/summary/
 *.h5
 
 # Solver licenses — never commit

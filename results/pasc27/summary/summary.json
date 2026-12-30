@@ -1,0 +1,167 @@
+{
+  "N": 1600,
+  "ref_failures": 0,
+  "valid_fraction": 0.985625,
+  "invalid": 23,
+  "abs_err_primal": {
+    "median": 6.151978174107064e-08,
+    "max": 5.8304197426639615e-05
+  },
+  "U_minus_ref": {
+    "median": 3.2893576515369283e-07,
+    "max": 0.00022755834743060088,
+    "min": -1.9576065213300353e-08
+  },
+  "converged": 0.715625,
+  "iters_median": 2300.0,
+  "iters_max": 30050,
+  "evicted": 607,
+  "batch_wall_s": 1255.3015057000157,
+  "batch_compile_s": 8.441762599977665,
+  "batch_instances_per_s": 1.274594185329017,
+  "ref_wall_s": 42.90204860002268,
+  "ref_instances_per_s": 37.29425638660887,
+  "ref_solver": "MOSEK",
+  "ref_workers": 6,
+  "n_devices": 6,
+  "gate_pass": false,
+  "by_k": {
+    "0": {
+      "n": 76,
+      "median_U_minus_ref": 9.604604056523414e-09,
+      "max_U_minus_ref": 2.04409541559869e-06,
+      "median_abs_primal_err": 4.6704646261552796e-09
+    },
+    "1": {
+      "n": 76,
+      "median_U_minus_ref": 1.4883496596285184e-07,
+      "max_U_minus_ref": 2.649424343914575e-06,
+      "median_abs_primal_err": 1.2904796176105293e-08
+    },
+    "2": {
+      "n": 73,
+      "median_U_minus_ref": 1.4824317134953802e-07,
+      "max_U_minus_ref": 3.2086187955471246e-06,
+      "median_abs_primal_err": 1.3642485086062806e-08
+    },
+    "3": {
+      "n": 73,
+      "median_U_minus_ref": 1.8533104434448333e-07,
+      "max_U_minus_ref": 2.3635075043770826e-06,
+      "median_abs_primal_err": 1.3172723578591672e-08
+    },
+    "4": {
+      "n": 73,
+      "median_U_minus_ref": 2.6237337075185607e-07,
+      "max_U_minus_ref": 4.653112496200151e-06,
+      "median_abs_primal_err": 1.1648463249525065e-08
+    },
+    "5": {
+      "n": 73,
+      "median_U_minus_ref": 1.8657710909586456e-07,
+      "max_U_minus_ref": 2.204355943058456e-05,
+      "median_abs_primal_err": 1.625053025477996e-08
+    },
+    "6": {
+      "n": 73,
+      "median_U_minus_ref": 2.2828958434750746e-07,
+      "max_U_minus_ref": 3.3438342203817584e-05,
+      "median_abs_primal_err": 9.915867127396893e-09
+    },
+    "7": {
+      "n": 73,
+      "median_U_minus_ref": 2.0934132882732825e-07,
+      "max_U_minus_ref": 3.21828662919188e-06,
+      "median_abs_primal_err": 1.6044134909520835e-08
+    },
+    "8": {
+      "n": 73,
+      "median_U_minus_ref": 1.8092927234203415e-07,
+      "max_U_minus_ref": 1.6416416886710916e-05,
+      "median_abs_primal_err": 2.5107782186672978e-08
+    },
+    "9": {
+      "n": 73,
+      "median_U_minus_ref": 4.204016970654756e-07,
+      "max_U_minus_ref": 6.241668113105003e-05,
+      "median_abs_primal_err": 5.454335805232802e-08
+    },
+    "10": {
+      "n": 72,
+      "median_U_minus_ref": 5.516146662776222e-07,
+      "max_U_minus_ref": 5.966663249717952e-05,
+      "median_abs_primal_err": 3.1369476793940976e-08
+    },
+    "11": {
+      "n": 72,
+      "median_U_minus_ref": 6.766069313990375e-07,
+      "max_U_minus_ref": 0.0001351801987661827,
+      "median_abs_primal_err": 1.3588704944611507e-07
+    },
+    "12": {
+      "n": 72,
+      "median_U_minus_ref": 7.38702770008981e-07,
+      "max_U_minus_ref": 5.6746344936298154e-05,
+      "median_abs_primal_err": 1.675093824204943e-07
+    },
+    "13": {
+      "n": 72,
+      "median_U_minus_ref": 5.646372889800411e-07,
+      "max_U_minus_ref": 0.00013017037948531707,
+      "median_abs_primal_err": 3.184187827298679e-07
+    },
+    "14": {
+      "n": 72,
+      "median_U_minus_ref": 6.439297823013224e-07,
+      "max_U_minus_ref": 0.00022755834743060088,
+      "median_abs_primal_err": 1.2746826474896444e-07
+    },
+    "15": {
+      "n": 72,
+      "median_U_minus_ref": 6.406733658592678e-07,
+      "max_U_minus_ref": 8.22335534327312e-05,
+      "median_abs_primal_err": 1.8679707292079684e-07
+    },
+    "16": {
+      "n": 72,
+      "median_U_minus_ref": 4.644343817583607e-07,
+      "max_U_minus_ref": 3.718155958637448e-05,
+      "median_abs_primal_err": 8.63439482690076e-08
+    },
+    "17": {
+      "n": 72,
+      "median_U_minus_ref": 4.5310448923419067e-07,
+      "max_U_minus_ref": 4.933840254606192e-05,
+      "median_abs_primal_err": 1.5772382744305702e-07
+    },
+    "18": {
+      "n": 72,
+      "median_U_minus_ref": 2.282230112948813e-06,
+      "max_U_minus_ref": 9.270610842659899e-05,
+      "median_abs_primal_err": 4.3560163659472906e-07
+    },
+    "19": {
+      "n": 72,
+      "median_U_minus_ref": 2.533260660575465e-06,
+      "max_U_minus_ref": 0.00014091157290113676,
+      "median_abs_primal_err": 1.062329341938728e-06
+    },
+    "20": {
+      "n": 72,
+      "median_U_minus_ref": 1.1202078758404399e-05,
+      "max_U_minus_ref": 3.9013068859339306e-05,
+      "median_abs_primal_err": 1.6365783057636918e-06
+    },
+    "21": {
+      "n": 72,
+      "median_U_minus_ref": 1.0661307485004823e-05,
+      "max_U_minus_ref": 1.0661307485004823e-05,
+      "median_abs_primal_err": 2.8877527342152653e-06
+    }
+  },
+  "sound_fraction": 1.0,
+  "unsound": 0,
+  "U_minus_repaired_lower_min": 1.4673650794438942e-08,
+  "gate_pass_sound": true,
+  "note": "23 instances fail the plan's tolerance rule (U >= beta_MOSEK - 1e-9 max(1,|beta|)) by <= 2e-8 at |beta| ~ 9; MOSEK's primal point is infeasible by ~1e-9 (affine) and lambda_min ~ -1.5e-9; repaired exactly-feasible objectives are below U for all 1600."
+}
