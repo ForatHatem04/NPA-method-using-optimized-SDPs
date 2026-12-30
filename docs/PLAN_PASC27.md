@@ -213,3 +213,16 @@ cores, same instances and tolerance; instances/s vs n; a regime map, not a speed
   `FT-initial-research-FHM` (373d61e). The latter is a strict ancestor and lacks the
   walls/screen library (8421445, eaf5ff5) that Phase 6 builds on, and the interior-point
   polish (15fb2ff).
+- 2026-12-30: **Phase 4 premise does not hold (stopped, question to the user).** Flora et
+  al. (arXiv:2607.14755 v2, "Moment Optimization in the Navascués-Pironio-Acín
+  Hierarchy", Flora, Matos, Heightman, Kriváchy, Garriga, Acín) state that for I3322 they
+  ran an exhaustive search over all 2^21 subsets, "giving ground-truth optimal solutions at
+  every budget k". Their heuristics are benchmarked against it; the optimum reaches NPA2 at
+  k = 8. The I3322 lattice is therefore not new ground truth. Their (4,4,2,2) study
+  (N = 40 candidates, 171 inequalities, C(40,20) ≈ 1.4e11 "entirely out of reach", RBM
+  heuristic only) has no ground truth. Their text does not list the 21 moments (code:
+  github.com/Ciscone7/OptimalMomentsNPA). They report NPA1 = 0.37500001 and NPA2 =
+  0.25102173 for I3322 in correlator form; our L2 value is 0.2509398 (Clarabel), so the
+  conventions must be reconciled before any comparison.
+- 2026-12-30: Phase 3 smoke (66 instances) passes the gate: certified U − β_MOSEK median
+  4.8e-8, all valid; FP64 eigh at tol 1e-9 is slow (24 % hit 100k iterations).
