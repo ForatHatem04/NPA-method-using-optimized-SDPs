@@ -74,11 +74,21 @@ def adapt_points(check_every: int, growth: float, max_iter: int) -> np.ndarray:
 
 class BatchedADMM:
     def __init__(self, ms: MomentStructure, settings: ADMMSettings | None = None,
-                 dtype=jnp.float32, device=None, devices=None):
+                 dtype=jnp.float32, device=None, devices=None, masked: bool = False):
         """devices: list of JAX devices to split the slots over (e.g. jax.devices()).
         Instances are independent, so each device runs ADMM on its own slots with
         no communication. On CPU, create one device per core with
         batchnpa.parallel.devices.configure_cpu_devices() before importing JAX.
+
+        masked: heterogeneous batch (PASC27 phase 2). solve() then takes a (B, n) row
+        mask m per instance; instance b solves the relaxation in which only X_SS
+        (S = rows with m = 1) must be PSD. The mask travels with the objective: each
+        slot's objective array is (n + 1, n), the last row holding m, so compaction,
+        refill, repacking and the eigh rescue move it with its instance unchanged.
+        Z-step: Z = M o Pi_PSD(M o V) + (1 - M) o V with M = m m^T (exact projection
+        onto {Z : Z_SS PSD}; the re-mask also removes any eigh leakage outside S x S).
+        The residuals are measured on the S x S block. masked=False is the original
+        solver, bit for bit.
         """
         self.ms = ms
         self.settings = st = settings or ADMMSettings()
@@ -104,6 +114,10 @@ class BatchedADMM:
         self._ipm_pool = None
         self._ipm_workers = 0
         self.limit = min(st.max_iter, st.fallback_after) if self.uses_fallback else st.max_iter
+        self.masked = masked
+        self._crows = ms.n + 1 if masked else ms.n   # rows of a slot's objective array
+        if masked and self.uses_ipm:
+            raise ValueError("masked batches support only the eigh rescue (one IPM model per row set)")
 
         n, G = ms.n, ms.G
         cls_flat = jnp.asarray(ms.cls.ravel(), dtype=jnp.int32)
@@ -144,15 +158,27 @@ class BatchedADMM:
 
         def make_chunk(proj_psd):
             def chunk(state, C):
+                if masked:   # unpack the row mask carried in the objective's last row
+                    mrow = C[:, n, :]
+                    C = C[:, :n, :]
+                    M = mrow[:, :, None] * mrow[:, None, :]
+                    nrm = lambda A: fro(M * A)
+                else:
+                    nrm = fro
+
                 def body(_, s_):
                     X, Z, U, rho, done, iters, r, s = s_
                     rho3 = rho[:, None, None]
                     Xn = proj_affine(Z - U + C / rho3)
                     Xh = Xn if alpha == 1.0 else alpha * Xn + (1.0 - alpha) * Z
-                    Zn = proj_psd(Xh + U)
+                    if masked:
+                        V = Xh + U
+                        Zn = M * proj_psd(M * V) + (1 - M) * V
+                    else:
+                        Zn = proj_psd(Xh + U)
                     Un = U + Xh - Zn
-                    rn = fro(Xn - Zn) / jnp.maximum(one, jnp.maximum(fro(Xn), fro(Zn)))
-                    sn = rho * fro(Zn - Z) / jnp.maximum(one, rho * fro(Un))
+                    rn = nrm(Xn - Zn) / jnp.maximum(one, jnp.maximum(nrm(Xn), nrm(Zn)))
+                    sn = rho * nrm(Zn - Z) / jnp.maximum(one, rho * nrm(Un))
                     keep = done[:, None, None]
                     return (jnp.where(keep, X, Xn), jnp.where(keep, Z, Zn), jnp.where(keep, U, Un),
                             rho, done, iters + (~done).astype(jnp.int32),
@@ -270,9 +296,9 @@ class BatchedADMM:
         K = self._compiled[P]
         n, dt = self.ms.n, self.dtype
         state = self._zero_state(P)
-        Cd = self._put(np.zeros((P, n, n), dt))
+        Cd = self._put(np.zeros((P, self._crows, n), dt))
         mask = self._put(np.zeros(P, bool))
-        z = self._put(np.zeros((P, n, n), dt))
+        z = self._put(np.zeros((P, self._crows, n), dt))
         state, Cd = K["refill"](state, Cd, mask, mask, z, self._put(np.zeros((P, n, n), dt)),
                                 self._put(np.zeros((P, n, n), dt)), self._put(np.zeros((P, n, n), dt)),
                                 self._put(np.full(P, self.settings.rho0, dt)), self._put(np.zeros(P, np.int32)))
@@ -320,10 +346,11 @@ class BatchedADMM:
         n, dt = self.ms.n, self.dtype
         sds = lambda shape, d: jax.ShapeDtypeStruct(shape, d, sharding=self._sharding)
         state = tuple(sds(a.shape, a.dtype) for a in self._zero_state(P))
-        C = sds((P, n, n), dt)
+        C = sds((P, self._crows, n), dt)
+        Cn = sds((P, n, n), dt)
         mask = sds((P,), jnp.bool_)
         kernels = {"chunk": self._chunk.lower(state, C).compile(),
-                   "refill": self._refill.lower(state, C, mask, mask, C, C, C, C,
+                   "refill": self._refill.lower(state, C, mask, mask, C, Cn, Cn, Cn,
                                                 sds((P,), dt), sds((P,), jnp.int32)).compile()}
         if self._warm is not None:
             kernels["warm"] = self._warm.lower(state, C).compile()
@@ -388,8 +415,8 @@ class BatchedADMM:
         def fill(state, Cd, new_slots, ids, empty):
             new = np.zeros(P, bool)
             new[new_slots] = True
-            arrs = [np.zeros((P, n, n), dt) for _ in range(4)] + [np.full(P, st.rho0, dt),
-                                                                  np.zeros(P, np.int32)]
+            arrs = ([np.zeros((P, self._crows, n), dt)] + [np.zeros((P, n, n), dt) for _ in range(3)]
+                    + [np.full(P, st.rho0, dt), np.zeros(P, np.int32)])
             arrs[0][new_slots] = Cs[ids]
             for a, v in zip(arrs[1:], inits(ids)):
                 a[new_slots] = v
@@ -415,7 +442,7 @@ class BatchedADMM:
                 on_harvest(ids, out)
 
         state = self._zero_state(P)
-        Cd = self._put(np.zeros((P, n, n), dt))
+        Cd = self._put(np.zeros((P, self._crows, n), dt))
         first = np.arange(min(P, N))
         state, Cd = fill(state, Cd, first, first, np.zeros(P, bool))
         slot[first] = first
@@ -551,19 +578,32 @@ class BatchedADMM:
             return jax.device_put(x, NamedSharding(self._mesh, P()))
         return self._put(x)
 
-    def solve(self, C, offset=None, on_final=None, target=None) -> ADMMResult:
+    def solve(self, C, offset=None, on_final=None, target=None, mask=None) -> ADMMResult:
         """Solve a batch. on_final(ids, Y, C_ids, offset_ids), if given, is called as soon
         as instances are final (converged, or out of iterations with no fallback left),
         with their FP64 dual matrices Y = scale * rho * U; see solve_certify.
 
         target: optional (B,) array; with settings.cert_every, an instance stops as soon
-        as its certified bound is <= target (e.g. the census threshold L + delta)."""
+        as its certified bound is <= target (e.g. the census threshold L + delta).
+
+        mask: (B, n) bool row sets, required iff the solver is masked; on_final then gets
+        the instances' masks as a fifth argument (certify with certify_batch(mask=...))."""
         st = self.settings
         C_np = np.asarray(C, dtype=np.float64)
         B = C_np.shape[0]
         offset = np.zeros(B) if offset is None else np.asarray(offset, dtype=np.float64)
         scale = objective_scale(C_np, st.scale_objective)
         Cs = (C_np / scale[:, None, None]).astype(self.dtype)
+        if self.masked:
+            from ..builder.masks import check_masks
+            if mask is None:
+                raise ValueError("a masked solver needs a (B, n) mask")
+            mask = check_masks(self.ms, mask)
+            if mask.shape[0] != B:
+                raise ValueError("mask and C must have the same batch size")
+            Cs = np.concatenate([Cs, mask[:, None, :].astype(self.dtype)], axis=1)
+        elif mask is not None:
+            raise ValueError("mask given to an unmasked solver (use masked=True)")
         compile_time = self.compile(B)
 
         def emit(ids_global, out, local_ids):
@@ -571,7 +611,10 @@ class BatchedADMM:
                 return
             Y = ((scale[ids_global] * out["rho"][local_ids].astype(np.float64))[:, None, None]
                  * out["U"][local_ids].astype(np.float64))
-            on_final(ids_global, Y, C_np[ids_global], offset[ids_global])
+            if self.masked:
+                on_final(ids_global, Y, C_np[ids_global], offset[ids_global], mask[ids_global])
+            else:
+                on_final(ids_global, Y, C_np[ids_global], offset[ids_global])
 
         def needs_rescue(out, ids):
             conv = (out["r"][ids] <= st.tol) & (out["s"][ids] <= st.tol)
@@ -606,7 +649,7 @@ class BatchedADMM:
             pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1))
             tgt = None if target is None else np.asarray(target, dtype=np.float64)
             self._cert_ctx = {"pool": pool,
-                              "check": self._make_cert_check(C_np, offset, scale, tgt)}
+                              "check": self._make_cert_check(C_np, offset, scale, tgt, mask)}
         t0 = time.perf_counter()
         self._extra_compile_s = 0.0
         try:
@@ -700,7 +743,7 @@ class BatchedADMM:
                                 "device": str(jax.devices()[0] if self.device is None else self.device),
                                 "n_devices": self.ndev})
 
-    def _make_cert_check(self, C_np, offset, scale, target):
+    def _make_cert_check(self, C_np, offset, scale, target, mask=None):
         """Host-side check for the certified-bound early stop: given global ids and the
         gathered (X, U, rho, r) of active slots, return a bool mask of instances to stop."""
         from ..certify.bounds import _certify_chunk
@@ -708,7 +751,8 @@ class BatchedADMM:
 
         def check(g, X, U, rho, r):
             Y = (scale[g] * rho.astype(np.float64))[:, None, None] * U.astype(np.float64)
-            bound = _certify_chunk(self.ms, C_np[g], offset[g], Y)["bound"]
+            bound = _certify_chunk(self.ms, C_np[g], offset[g], Y,
+                                   None if mask is None else mask[g])["bound"]
             stop = np.zeros(len(g), bool)
             if target is not None:
                 stop |= bound <= target[g]
@@ -718,7 +762,7 @@ class BatchedADMM:
             return stop & np.isfinite(bound)
         return check
 
-    def solve_certify(self, C, offset=None, workers: int | None = None, target=None):
+    def solve_certify(self, C, offset=None, workers: int | None = None, target=None, mask=None):
         """Solve and certify with overlap: final instances are certified on CPU threads
         while the device keeps solving the rest (pipelining).
 
@@ -737,14 +781,14 @@ class BatchedADMM:
         pool = ThreadPoolExecutor(max_workers=workers or (os.cpu_count() or 1))
         futures = []
 
-        def job(ids, Y, Cb, offb):
-            r = _certify_chunk(self.ms, Cb, offb, Y)
+        def job(ids, Y, Cb, offb, mb=None):
+            r = _certify_chunk(self.ms, Cb, offb, Y, mb)
             for k in keys:
                 cert[k][ids] = r[k]
 
         t0 = time.perf_counter()
         res = self.solve(C, offset, on_final=lambda *a: futures.append(pool.submit(job, *a)),
-                         target=target)
+                         target=target, mask=mask)
         t1 = time.perf_counter()
         for f in futures:
             f.result()
@@ -777,6 +821,6 @@ class BatchedADMM:
             st = dataclasses.replace(self.settings, psd_projection="eigh", poly_dtype=None,
                                      warm_projection=None, warm_iters=0, fallback_after=None)
             self._rescue = BatchedADMM(self.ms, st, dtype=self.dtype, device=self.device,
-                                       devices=self._devices_arg)
+                                       devices=self._devices_arg, masked=self.masked)
             self._rescue._pow2_slots = True
         return self._rescue

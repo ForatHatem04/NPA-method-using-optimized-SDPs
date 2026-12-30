@@ -206,10 +206,15 @@ def _lam_max_ub(Y: np.ndarray):
     return lam, ub
 
 
-def shifted_dual(ms: MomentStructure, C: np.ndarray, Y0: np.ndarray) -> np.ndarray:
+def shifted_dual(ms: MomentStructure, C: np.ndarray, Y0: np.ndarray,
+                 mask: np.ndarray | None = None) -> np.ndarray:
     """(B, n, n) symmetric float Y actually certified by _certify_chunk: Y0 symmetrized,
     then shifted on each free group so that the group sums of C - Y vanish (up to
-    rounding). The certificate is valid for this exact floating-point Y."""
+    rounding). The certificate is valid for this exact floating-point Y.
+
+    mask (B, n) bool (row sets S): Y is first set to 0 outside S x S, and the shift of
+    each free group is spread over its entries inside S x S only, so Y stays in the dual
+    cone of {X : X_SS PSD} (zero outside S x S)."""
     B, n = C.shape[0], ms.n
     G, flat = ms.G, ms.cls.ravel()
     idx = (np.arange(B)[:, None] * G + flat[None, :]).ravel()
@@ -219,14 +224,30 @@ def shifted_dual(ms: MomentStructure, C: np.ndarray, Y0: np.ndarray) -> np.ndarr
     Cf = np.asarray(C, dtype=np.float64).reshape(B, n * n)
     Y0 = np.asarray(Y0, dtype=np.float64)
     Yf = (0.5 * (Y0 + np.swapaxes(Y0, -1, -2))).reshape(B, n * n)
-    shift = np.where(free, gsum(Cf) / cnt - gsum(Yf) / cnt, 0.0)   # (B, G)
-    return (Yf + shift[:, flat]).reshape(B, n, n)
+    if mask is None:
+        shift = np.where(free, gsum(Cf) / cnt - gsum(Yf) / cnt, 0.0)   # (B, G)
+        return (Yf + shift[:, flat]).reshape(B, n, n)
+    m = np.asarray(mask, dtype=np.float64)
+    M = (m[:, :, None] * m[:, None, :]).reshape(B, n * n)
+    Yf = Yf * M
+    cntS = gsum(M)
+    shift = np.where(free & (cntS > 0), (gsum(Cf) - gsum(Yf)) / np.where(cntS > 0, cntS, 1.0), 0.0)
+    return (Yf + shift[:, flat] * M).reshape(B, n, n)
 
 
-def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray) -> dict:
+def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray,
+                   mask: np.ndarray | None = None) -> dict:
     """Vectorized certify_instance over a chunk (identical bound formula).
 
-    Non-finite instances get bound = +inf and ok = False (see module docstring)."""
+    Non-finite instances get bound = +inf and ok = False (see module docstring).
+
+    mask (B, n) bool, optional: instance b solves the relaxation in which only the block
+    X_SS (S = its row set, level-1 rows included) must be PSD. Then Y is zero outside
+    S x S (shifted_dual), <Y, X> = <Y_SS, X_SS> <= |S| max(0, lambda_max(Y_SS)) because
+    X_ii <= 1 on S, and lambda_max^+(Y) = lambda_max^+(Y_SS) (the other eigenvalues are
+    0), so the formula holds with n replaced by |S|. The |r_k| terms need |y_k| <= 1 only
+    for groups with r_k != 0: those meet S x S (C is supported on level-1 moments, which
+    lie in S x S), where PSD of X_SS with the level-1 rows present gives |y_k| <= 1."""
     B, n = C.shape[0], ms.n
     Y0 = np.asarray(Y0, dtype=np.float64)
     C = np.asarray(C, dtype=np.float64)
@@ -239,7 +260,8 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
         res["correction"][:] = np.inf
         res["ok"] = good.copy()
         if good.any():
-            sub = _certify_chunk(ms, C[good], offset[good], Y0[good])
+            sub = _certify_chunk(ms, C[good], offset[good], Y0[good],
+                                 None if mask is None else np.asarray(mask)[good])
             for k in res:
                 res[k][good] = sub[k]
         return res
@@ -252,7 +274,7 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     free = ~ms.fixed_mask
 
     Cf = np.asarray(C, dtype=np.float64).reshape(B, n * n)
-    Yf = shifted_dual(ms, C, Y0).reshape(B, n * n)
+    Yf = shifted_dual(ms, C, Y0, mask).reshape(B, n * n)
     D = Cf - Yf
     r = gsum(D)
     absD_total = np.abs(D).sum(axis=1)
@@ -261,7 +283,8 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
     eq_residual = np.abs(r[:, free]).sum(axis=1)
     Y = Yf.reshape(B, n, n)
     lam, lam_ub = _lam_max_ub(Y)
-    trace_term = n * np.maximum(0.0, lam_ub)
+    size = n if mask is None else np.asarray(mask, dtype=bool).sum(axis=1)  # tr X_SS <= |S|
+    trace_term = size * np.maximum(0.0, lam_ub)
     fixed_abs = np.abs(np.asarray(offset, dtype=np.float64)) + np.abs(r[:, ~free]) @ np.abs(ms.fixed_vals[~free])
     bound = _assemble(dual_value, eq_residual, trace_term, absD_total, fixed_abs, n, G)
     return {"bound": bound, "dual_value": dual_value, "lam_max": lam,
@@ -269,7 +292,8 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
 
 
 def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.ndarray,
-                  workers: int | None = None, chunk: int = 1024) -> dict:
+                  workers: int | None = None, chunk: int = 1024,
+                  mask: np.ndarray | None = None) -> dict:
     """Certify a batch: vectorized over instances, chunks spread over threads
     (NumPy's batched eigvalsh releases the GIL).
 
@@ -283,7 +307,7 @@ def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.
 
     def one(i):
         sl = slice(i, i + chunk)
-        return _certify_chunk(ms, C[sl], offset[sl], Y[sl])
+        return _certify_chunk(ms, C[sl], offset[sl], Y[sl], None if mask is None else mask[sl])
 
     if workers <= 1 or len(starts) == 1:
         parts = [one(i) for i in starts]

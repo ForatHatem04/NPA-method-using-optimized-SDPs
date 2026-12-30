@@ -45,7 +45,13 @@ class MomentStructure:
 
 def build_moment_structure(sc: Scenario, level) -> MomentStructure:
     level = normalize_level(level)
-    words = generating_words(sc, level)
+    return build_from_words(sc, generating_words(sc, level), level)
+
+
+def build_from_words(sc: Scenario, words: List[Word], level: str = "custom") -> MomentStructure:
+    """Moment structure indexed by an explicit list of (reduced, distinct) words, e.g. a
+    subset of a level's rows: the relaxation restricted to those rows."""
+    words = list(words)
     n = len(words)
     index: dict = {}
     group_words: List[Optional[Word]] = []
