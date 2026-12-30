@@ -10,7 +10,9 @@ Pipeline per chunk of random inequalities (instance i uses seed base + i):
   stage "L1+AB" : level 1+AB, FP32, to tolerance
   stage "L2"    : level 2,    FP32, to tolerance
   stage "L1+AB+AAB+ABB": the next level (n = 52 for 3322, 89 for CGLMP3), FP32
-  stage "polish": last level, FP64 eigh, tight tolerance (still-undecided only)
+  stage "polish": last level, tight tolerance, still-undecided borderline instances only:
+                  an interior-point solver on CPU processes (--polish-solver, default
+                  MOSEK; its dual is certified like an ADMM dual) or FP64 ADMM (admm)
 
 Each stage runs only on instances still *undecided*. An instance is settled
 when its certified upper bound b satisfies b <= L + delta, which certifies that
@@ -74,7 +76,47 @@ def _bucket(B: int, minimum: int = 16) -> int:
 class StageRunner:
     def __init__(self, sc, dtype, devices=None):
         self.sc, self.dtype, self.devices = sc, dtype, devices
-        self._ms, self._solvers = {}, {}
+        self._ms, self._solvers, self._pools = {}, {}, {}
+
+    def run_ipm(self, name, level, cg, solver, tol, workers):
+        """Solve every instance with an interior-point solver on `workers` single-threaded
+        processes (one parameterized CVXPY model each) and certify its dual in FP64,
+        exactly like an ADMM dual: the bound is valid whatever the solver returns. An
+        instance whose solve fails gets bound +inf (it stays undecided)."""
+        from ..builder import objective_matrices
+        from ..certify.bounds import certify_batch
+        from ..solvers.reference import _pool_solve, process_pool
+
+        ms = self.ms(level)
+        C, off = objective_matrices(ms, cg)
+        B = len(cg)
+        compile_s = 0.0
+        key = (level, solver, tol)
+        if key not in self._pools:
+            self._pools[key], compile_s, _ = process_pool(ms, workers, solver, tol)
+        pool = self._pools[key]
+        t0 = time.perf_counter()
+        futs = [pool.submit(_pool_solve, [(i, C[i], float(off[i]))]) for i in range(B)]
+        rows = [r for f in futs for r in f.result()]
+        solve_s = time.perf_counter() - t0
+        Y = np.full((B, ms.n, ms.n), np.nan)
+        for r in rows:
+            if r[6] is not None and np.isfinite(r[6]).all():
+                Y[r[0]] = r[6]
+        good = np.isfinite(Y).all((1, 2))
+        bound = np.full(B, np.inf)
+        t1 = time.perf_counter()
+        if good.any():
+            bound[good] = certify_batch(ms, C[good], off[good], Y[good])["bound"]
+        return {"bound": bound, "iters": np.zeros(B, np.int32), "converged": good,
+                "cert_stopped": 0, "failed": int((~good).sum()),
+                "solve_s": solve_s, "compile_s": compile_s,
+                "certify_s": time.perf_counter() - t1, "padded_to": 0}
+
+    def close(self):
+        for p in self._pools.values():
+            p.shutdown()
+        self._pools.clear()
 
     def ms(self, level):
         from ..builder import build_moment_structure
@@ -127,6 +169,11 @@ def main(argv=None):
     p.add_argument("--polish-tol", type=float, default=1e-9)
     p.add_argument("--polish-margin", type=float, default=1e-2,
                    help="polish only undecided instances with bound - L <= margin * local range")
+    p.add_argument("--polish-solver", default="MOSEK", choices=["admm", "MOSEK", "CLARABEL", "SCS"],
+                   help="polish stage: FP64 ADMM on the devices, or an interior-point solver on "
+                        "--polish-workers CPU processes (its dual goes through the same certificate)")
+    p.add_argument("--polish-workers", type=int, default=None,
+                   help="processes for an interior-point polish (default: usable cores)")
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--max-iter", type=int, default=20000)
     p.add_argument("--delta-rel", type=float, default=1e-4,
@@ -174,6 +221,8 @@ def main(argv=None):
     if not args.no_polish:
         stages.append(("polish", levels[-1], polish_st))
     stage_dtype = {"polish": "float64"}
+    polish_workers = args.polish_workers or (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
     names = (["walls"] if args.walls else []) + [s[0] for s in stages]
     lib = pool = None
     if args.walls:
@@ -302,8 +351,13 @@ def main(argv=None):
                 idx = idx[prev - L[idx] <= args.polish_margin * (L[idx] - Lmin[idx])]
             if idx.size == 0:
                 continue
-            r = runner.run(name, level, st, cg[idx], workers=args.workers, dtype=stage_dtype.get(name),
-                           target=L[idx] + delta[idx])
+            if name == "polish" and args.polish_solver != "admm":
+                r = runner.run_ipm(name, level, cg[idx], args.polish_solver, args.polish_tol,
+                                   polish_workers)
+                stats[name]["failed"] = stats[name].get("failed", 0) + r["failed"]
+            else:
+                r = runner.run(name, level, st, cg[idx], workers=args.workers,
+                               dtype=stage_dtype.get(name), target=L[idx] + delta[idx])
             out[f"bound_{name}"][start + idx] = r["bound"]
             iters[name][start + idx] = r["iters"]
             ok = r["bound"] <= L[idx] + delta[idx]
@@ -323,6 +377,7 @@ def main(argv=None):
         print(f"[{done:>8d}/{N}] undecided after all stages: {int((settled_at[:done] < 0).sum())}  "
               f"elapsed {time.perf_counter() - t_start:7.1f}s", flush=True)
     gen.shutdown()
+    runner.close()
     if pool is not None:
         pool.shutdown()
     wall = time.perf_counter() - t_start

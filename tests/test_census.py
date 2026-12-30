@@ -9,7 +9,8 @@ import pytest
 pytest.importorskip("jax")
 
 ARGS = ["--scenario", "chsh", "--family", "mixed", "--lam", "0.5", "--n", "48", "--chunk", "16",
-        "--slots", "16", "--levels", "1,1+AB", "--tol", "1e-5"]
+        "--slots", "16", "--levels", "1,1+AB", "--tol", "1e-5",
+        "--polish-solver", "CLARABEL", "--polish-workers", "2"]
 
 
 def _run(out, extra=(), env_extra=None):
@@ -48,3 +49,20 @@ def test_resume_rejects_different_settings(tmp_path):
     r = subprocess.run([sys.executable, "-m", "batchnpa.bench.census", *ARGS[:-2], "--tol", "1e-4",
                         "--out", str(part), "--resume"], capture_output=True, text=True, timeout=900)
     assert r.returncode != 0 and "different settings" in (r.stderr + r.stdout)
+
+
+def test_ipm_polish_matches_admm_polish(tmp_path):
+    """Interior-point polish (Clarabel, certified dual) gives bounds no looser than the FP64
+    ADMM polish on the same instances, beyond solver tolerance."""
+    out = {}
+    for s in ("admm", "CLARABEL"):
+        p = tmp_path / f"{s}.npz"
+        r = _run(p, extra=["--chunk", "48", "--polish-solver", s, "--polish-workers", "2",
+                           "--polish-margin", "1"])
+        assert r.returncode == 0, r.stderr[-2000:]
+        out[s] = np.load(p)
+    a, b = out["admm"]["bound_polish"], out["CLARABEL"]["bound_polish"]
+    assert np.array_equal(np.isfinite(a), np.isfinite(b))
+    m = np.isfinite(a)
+    if m.any():
+        assert np.all(b[m] <= a[m] + 1e-6)
