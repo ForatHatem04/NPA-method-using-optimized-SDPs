@@ -195,10 +195,10 @@ cores, same instances and tolerance; instances/s vs n; a regime map, not a speed
 
 ## Deliverables
 
-- [ ] docs/recon_pasc27.md
-- [ ] Verified certificate + tests (Phase 1)
-- [ ] Masked solver + tests (Phase 2)
-- [ ] results/pasc27/validation/ CSV and plot (Phase 3)
+- [x] docs/recon_pasc27.md (fe86f17, e228226)
+- [x] Verified certificate + tests (Phase 1, b148ab8)
+- [x] Masked solver + tests (Phase 2, e42091b)
+- [x] results/pasc27/validation/ CSV and plot (Phase 3, run 99b5aae8385b; gate: see HISTORY)
 - [ ] results/pasc27/lattice/ data, best-subset table, convergence curve (Phase 4)
 - [ ] Escalation comparison (Phase 5)
 - [ ] See-saw, inner-point GEMM, NS + Tsirelson transfer LP + tests (Phase 6)
