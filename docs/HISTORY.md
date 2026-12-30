@@ -818,6 +818,71 @@ every time and within 1e-9 of it; CHSH bounds ≥ 2√2.
 Certification runs on CPU threads overlapped with the solve, so the 2× matters only where
 it is exposed (`cert_every` checks, the census tail).
 
+### 2026-12-30 · Phase 2: masked heterogeneous batching · `e42091b`
+
+`BatchedADMM(ms, st, masked=True).solve(C, off, mask=(B, n) bool)`: instance b solves the
+relaxation in which only X_SS is PSD (S = its rows; the level-1 rows are required, checked).
+- The mask rides in an extra row of each slot's objective array ((n+1)×n), so compaction,
+  refill, tail repacking and the eigh rescue move it with its instance without new code
+  paths. `masked=False` is the old solver bit for bit. The IPM rescue is refused for masked
+  solvers (one CVXPY model per row set).
+- Z = M∘Π(M∘V) + (1−M)∘V with M = m mᵀ: the exact projection onto {Z : Z_SS ⪰ 0}; the
+  re-mask also removes eigh leakage. Residuals r, s are measured on the S×S block. The
+  X-step is unchanged (global group averaging): Bell coefficients live on level-1 moments,
+  which are always in S×S, so this is exactly the subset relaxation.
+- Certificate (`certify_batch(..., mask=)`): Y set to 0 outside S×S, free-group shift
+  spread over the group's S entries, trace multiplier |S|; λ_max⁺ of the masked n×n Y equals
+  λ_max⁺(Y_SS). Proof in the `_certify_chunk` docstring.
+- `builder.masks`: `level_mask`, `mask_from_words`, `check_masks`, `restrict` (stand-alone
+  structure of a row subset, via the new `build_from_words`).
+
+Tests (`tests/test_masked.py`, 5): `restrict(L2, 1+AB rows)` equals the 1+AB structure;
+all-ones mask = unmasked (same iterations, X to 1e-12); 1+AB mask inside L2, in a batch
+mixed with full-L2 instances, matches the 1+AB solver and the L2 solver within 2e-5;
+masked certificates ≥ Clarabel on the restricted SDP; masks survive compaction and forced
+eviction (poly → eigh rescue). Full suite: 90 passed.
+
+### 2026-12-30 · Phase 3: validation against MOSEK · run `99b5aae8385b` (commit `eb1e82e`)
+
+`python -m batchnpa.bench.pasc27_validate --tol 1e-8 --max-iter 30000 --cpu-devices 6
+--devices all --log --label pasc27-validation-cpu`. 1600 instances: 1000 random row subsets
+for I3322 and 200 for each of 3 random 3322 expressions (correlators + 0.5 × marginals),
+stratified over k = 0..21, NPA1 always in. Reference: MOSEK (tol 1e-9) on the stand-alone
+subset SDP. BatchNPA: one masked FP64 eigh batch on the L2 template, laptop CPU (6 devices).
+
+| Metric | Value |
+|---|---|
+| certified U − β_MOSEK, median / max | 3.3e-7 / 2.3e-4 |
+| \|primal − β_MOSEK\|, median / max | 6.2e-8 / 5.8e-5 |
+| U ≥ β_MOSEK − 1e-9·max(1,\|β\|) (plan's rule) | 1577/1600 |
+| U ≥ objective of MOSEK's point made exactly feasible (sound rule) | **1600/1600** (min margin 1.5e-8) |
+| converged to tol 1e-8 within 30 000 iterations | 71.6 % (607 evicted to the eigh rescue) |
+| throughput | batch 1.27 instances/s (1255 s); MOSEK 37 instances/s on 6 processes |
+
+**Gate.** The median error passes (< 1e-6). The plan's tolerance rule fails on 23 instances
+(22 of one expression with β ≈ 9.380), by ≤ 2e-8 (≤ 2.1e-9 relative). Diagnosis: MOSEK's
+value overshoots, not the certificate. (i) For that expression β equals the local bound L
+(computed exactly) at large k, our U is L + 5e-11 at every k, while MOSEK's values for
+subsets with the same β scatter by 1e-8. (ii) In 5 of the 23, MOSEK's reported value
+exceeds the rigorous upper bound obtained by certifying MOSEK's own dual. (iii) MOSEK's
+primal point is infeasible by ~8e-10 (affine) and λ_min ≈ −1.5e-9; made exactly feasible
+(group means, then mixing with Γ₀ under a Cholesky-proven λ_min bound) its objective is
+below U for all 1600 instances. The script now reports both rules (`sound`, `gate_pass_sound`).
+
+Speed: FP64 eigh at tol 1e-8 on a laptop CPU is ~30× slower than MOSEK on the same 6
+cores for n = 28; this validates correctness, not speed (GPU and FP32 are the speed layer).
+Outputs (git-ignored): `results/pasc27/validation/{validation.csv, summary.json,
+error_vs_k.png}`.
+
+### 2026-12-30 · Phase 4 premise does not hold (paused)
+
+Flora et al., arXiv:2607.14755 v2 ("Moment Optimization in the Navascués-Pironio-Acín
+Hierarchy"), already ran an exhaustive search over all 2^21 I3322 subsets ("ground-truth
+optimal solutions at every budget k"); the optimum reaches NPA2 at k = 8. Their (4,4,2,2)
+study (40 candidates, 171 inequalities) has no ground truth. They report NPA2 = 0.25102173
+for I3322 (correlator form) against our L2 = 0.2509398: conventions to reconcile. Waiting for
+a decision on the Phase 4 target (see `docs/PLAN_PASC27.md`).
+
 ---
 
 ## Open issues

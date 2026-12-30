@@ -285,6 +285,21 @@ falls below the rule-1 target, without reaching the LP optimum. Degenerate
 cycling is cut off by an iteration cap, which still returns a valid $\alpha$.
 
 %======================================================================
+\subsection{Masked heterogeneous batching}\label{sec:masked-method}
+One template of size $n$ can carry a different relaxation per instance. Instance
+$i$ has a row set $S_i$ (the level-1 rows always included) and only the block
+$X_{S_iS_i}$ must be PSD; entries outside $S_i\times S_i$ are free. With $m_i$ the
+0/1 row indicator and $M=m_im_i^{\mathsf T}$, the Z-step becomes
+$Z=M\circ\Pi_{\mathrm{PSD}}(M\circ V)+(1-M)\circ V$, the exact projection onto
+$\{Z: Z_{SS}\succeq0\}$, and the residuals are measured on $S\times S$. The X-step
+is unchanged: the Bell coefficients live on level-1 moments, which always lie in
+$S\times S$, so this is exactly the relaxation on the rows $S$. The mask travels
+in an extra row of each slot's objective array, so compaction, repacking and
+eviction move it with its instance. Certification uses a dual $Y$ that is zero
+outside $S\times S$ (the free-group shift is spread over the $S$ entries only) and
+the trace bound $\tr X_{SS}\le|S|$, valid because PSD of $X_{SS}$ with the level-1
+rows present gives $X_{ii}\le1$ on $S$.
+
 \section{Experimental setup}
 %======================================================================
 \paragraph{Hardware.} All results so far are from a development laptop: an
@@ -710,6 +725,21 @@ LP is the main remaining per-instance cost. For comparison, MOSEK took
 98\,ms per instance per core to solve the SDP itself.
 
 %======================================================================
+\subsection{Masked batching against MOSEK}\label{sec:masked}
+We drew 1600 row subsets of the 21 level-2 words added to NPA level~1 (3322):
+1000 with the I3322 objective and 200 for each of three random expressions,
+stratified over $k=0,\dots,21$ added words. Each was solved by MOSEK (tol
+$10^{-9}$) as a stand-alone SDP on its rows, and all 1600 together in one masked
+FP64 batch on the level-2 template. The certified bound exceeds MOSEK's value by
+a median $3.3\times10^{-7}$ (maximum $2.3\times10^{-4}$, from instances still
+unconverged after 30\,000 iterations). In 23 instances the certified bound lies
+below MOSEK's value, by at most $2\times10^{-8}$ at $|\beta|\approx9$. These are
+MOSEK overshooting: its primal point violates the constraints by about $10^{-9}$,
+and once made exactly feasible (group means, then mixing with $\Gamma_0$ under a
+proven $\lambda_{\min}$ bound) its objective lies below our certified bound for
+all 1600 instances. In 5 of the 23, MOSEK's value even exceeds the rigorous bound
+we obtain by certifying MOSEK's own dual. Source: run log, run \texttt{99b5aae8385b}.
+
 \section{Limitations and threats to validity}
 %======================================================================
 \begin{itemize}
