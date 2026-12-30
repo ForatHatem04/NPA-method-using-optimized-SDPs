@@ -739,6 +739,85 @@ cores: 1.04–1.14× (I3322 and CGLMP₃ 1+AB), median excess 2.6e-4 → 8e-5. T
 gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
 ≈ 1.3–1.5×). The speed case stays on the GPU.
 
+### 2026-12-30 · Census: interior-point polish; walls vs no walls · `15fb2ff`
+
+**Why.** In the 21 Dec 4096-instance census (3322, λ = 0.5, levels 1, 1+AB, 2, 6 CPU
+devices) the FP64 ADMM polish took 932 s of 1258 s (no walls) and 777 s of 1108 s (walls),
+and it settled only 55 of 234 (40 of 200) borderline instances: ADMM does not reach tol 1e-9.
+
+**Change.** `--polish-solver {admm, MOSEK, CLARABEL, SCS}` (default MOSEK): the polish queue
+goes straight to single-threaded interior-point workers (`StageRunner.run_ipm`, the
+`process_pool` of the tail rescue); each dual Y = −S goes through the same FP64 certificate.
+256-instance check: polish 17.6 s → 0.3 s, 8/11 settled instead of 3/11; MOSEK and
+Clarabel agree to 8.5e-7 of the local range.
+
+| Run (label) | Polish | Wall | Polish solve | Polish settled | L1+AB / L2 solves | Candidates |
+|---|---|---|---|---|---|---|
+| `census-3322-lam0.5-nowalls-4096` | ADMM FP64 | 1258 s | 932 s | 55/234 | 2870 / 417 | 6.88 % |
+| `census-3322-lam0.5-walls-4096` | ADMM FP64 | 1108 s | 777 s | 40/200 | 2348 / 376 | 6.42 % |
+| `census-3322-lam0.5-nowalls-ipm-4096` | MOSEK | **425 s** | 6.2 s | 115/234 | 2870 / 417 | **5.42 %** |
+| `census-3322-lam0.5-walls-ipm-4096` | MOSEK | **319 s** | 4.4 s | 81/200 | 2348 / 376 | **5.42 %** |
+
+- 3.0× (no walls) and 3.5× (walls) end to end. Walls now save 25 % of the wall time
+  (12 % before); they settle 1356/4096 instances with zero SDPs and avoid 17 % of the
+  L1+AB + L2 solves (3287 → 2724), mostly instances L1 would settle anyway.
+- **The earlier candidate-violation fractions were inflated**: the ADMM polish left
+  instances whose NPA bound equals L unsettled. With the interior-point polish both
+  configurations give the same 5.42 %.
+- Both IPM runs are marked dirty (the certificate was being edited during them; bounds
+  change by ~1e-12, labels are unaffected). To be re-run on a clean commit for the paper.
+
+### 2026-12-30 · PASC27 plan; Phase 0 reconnaissance · `fe86f17`
+
+New plan in `docs/PLAN_PASC27.md` (branch `pasc27`): masked heterogeneous batching and the
+I3322 moment-selection lattice, a two-sided certified census (atlas of 3322), certified
+mixed precision; must-fix: a verified λ_max. Branch created from `FT-maths-edge-FHM`, not
+from `FT-initial-research-FHM`, which lacks the walls code (logged in the plan).
+
+Map of the code in `docs/recon_pasc27.md`. Findings:
+- Rows are Collins–Gisin projectors; groups and the objective as in the plan's maths; the
+  certificate formula agrees with the plan.
+- **1+AB is a principal but not a leading submatrix of L2** (rows 0–6, 9–11, 14–16,
+  19–21); the docstring of `generating_words` and open issue 14 said "leading". Corrected.
+- The polynomial projection maps 0 to 0 exactly (odd composites); eigh can leak into a
+  zero block, so masked runs must re-mask after the Z-step.
+- No action of G on template words exists yet. The I3322 stabilizer in G has order 8;
+  outcome flips act trivially on subsets that contain NPA1, so the lattice reduction is ≤ 8×.
+- Masked certificate: the dual shift must be restricted to S×S, n → |S|; |y_k| ≤ 1 holds on
+  S because `cls[XY,XY] == cls[Y,XY]` with NPA1 present.
+
+### 2026-12-30 · Phase 1: verified λ_max and rigorous sums in the certificate · `b148ab8`
+
+**Before.** λ_max(Y) + `EIG_SAFETY·n·eps·‖Y‖_F` (a LAPACK backward-error estimate, open
+issue 4); the length-G sums of the bound were covered only implicitly.
+
+**Now** (`certify/bounds.py`):
+- With t = LAPACK λ_max + margin, a floating-point Cholesky of A = fl(tI − Y) that runs to
+  completion gives RᵀR = A + ΔA, |ΔA| ≤ γ_{n+1}|Rᵀ||R| (Higham, *Accuracy and Stability*,
+  Thm 10.3, any order of the inner products), so
+  λ_max(Y) ≤ t + γ_{n+1}‖R‖_F² + eps·max|A_ii| (`_verified_lam_max_ub`). This is the argument
+  behind Rump's `isspd` (BIT 46, 2006); the paper's text was not accessible, so the
+  constants are derived from Higham directly. The Cholesky is a batched NumPy loop, so the
+  theorem applies regardless of LAPACK's blocking. On failure the margin grows 16× (8
+  tries), then Gershgorin.
+- Sums (`_assemble`): r_g errors ≤ n² eps Σ|D| (|v_g| ≤ 1); dual value and Σ|r_k| errors
+  ≤ γ_{G+1}(|offset| + Σ|v_g r_g| + Σ|r_k|); assembly γ_4; slack terms inflated by
+  (1 + 1e-6); the result rounded up by two ulps.
+- `shifted_dual()` returns the exact floating-point Y that is certified.
+
+**Tests** (`tests/test_certificate_verified.py`): mpmath at 50 digits on random, PSD-boundary
+(scales 1e-6 to 1e6) and real CHSH L1 / I3322 1+AB duals; the bound is ≥ the exact value
+every time and within 1e-9 of it; CHSH bounds ≥ 2√2.
+
+| Case | n | Bound change (median / max) | Certify time per instance (old → new, 1 thread) |
+|---|---|---|---|
+| CHSH 1 | 5 | 1.5e-13 / 1.5e-13 | 5.7 → 11.6 µs |
+| I3322 1+AB | 16 | 7.0e-13 / 2.0e-12 | 38 → 79 µs |
+| I3322 2 | 28 | 4.9e-13 / 5.1e-12 | 179 → 390 µs |
+
+Certification runs on CPU threads overlapped with the solve, so the 2× matters only where
+it is exposed (`cert_every` checks, the census tail).
+
 ---
 
 ## Open issues
@@ -748,8 +827,8 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
 3. **The `gap` metric in `bench.run`** is measured against the ADMM primal,
    which can overshoot slightly and give a negative gap. Report bound − MOSEK
    instead.
-4. **λ_max error term.** It uses a LAPACK backward-error bound, not interval
-   arithmetic. Consider Rump's Cholesky test if a fully verified bound is needed.
+4. ~~λ_max error term~~: verified by a Cholesky test (Higham Thm 10.3), sums made
+   rigorous (`b148ab8`).
 5. ~~No GPU numbers yet~~: Modal T4/L4 and Kaggle T4 `quick` done; V100/A100/H100 pending.
 6. **Census prerequisites:** local bound by enumerating deterministic
    strategies (64 for 3322, 81 for CGLMP₃); running several levels on the
@@ -767,7 +846,8 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
     the candidate instances at both levels.
 14. **Higher levels converge slowly** (n = 52–88 did not reach tol 1e-7 in
     50 000 iterations): consider Anderson acceleration or warm starts from the
-    previous level (lower levels are leading principal submatrices).
+    previous level (lower levels are principal submatrices; *not* leading ones for
+    1+AB → 2, see `docs/recon_pasc27.md`).
 15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
 16. ~~Stagnation-based fallback~~ (`d1add46`); still ≈5 % evicted at L2, B = 4096.
 17. **Fused polynomial-projection kernel** (Pallas/Triton): one kernel per

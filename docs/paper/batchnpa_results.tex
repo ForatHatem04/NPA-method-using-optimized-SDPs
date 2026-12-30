@@ -185,12 +185,25 @@ second, $\Gamma\succeq0$ and $\tr\Gamma\le n$ (each diagonal entry is at most 1)
 so $\langle Y,\Gamma\rangle\le\lambda_{\max}^+(Y)\,n$.
 \end{proof}
 We take $Y=\sigma\rho U$ from ADMM ($\sigma$ undoes the objective scaling) and
-shift it on each free group so that $r_k\approx0$. In FP64 we add rounding
-slack: a backward-error bound $10\,n\,\varepsilon\|Y\|_F$ on $\lambda_{\max}$, and
-$n^2\varepsilon\sum|\cdot|$ on the sums. This is the post-processing idea of
-VSDP~\cite{jansson2008}. Since the bound holds for \emph{any} $Y$, an
-inaccurate or low-precision solve can only loosen it. \emph{Caveat:} the
-$\lambda_{\max}$ error term is a backward-error bound, not interval arithmetic.
+shift it on each free group so that $r_k\approx0$. Every floating-point step
+is then bounded rigorously, in round-to-nearest FP64 without directed rounding.
+For $\lambda_{\max}$ we take $t$ slightly above the computed eigenvalue and run a
+floating-point Cholesky factorization of $A=\mathrm{fl}(tI-Y)$. If it runs to
+completion, the computed factor satisfies $R^{\mathsf T}R=A+\Delta A$ with
+$|\Delta A|\le\gamma_{n+1}|R^{\mathsf T}||R|$~\cite[Thm.~10.3]{higham2002}, hence
+\[
+  \lambda_{\max}(Y)\;\le\;t+\gamma_{n+1}\|R\|_F^2+\varepsilon\max_i|A_{ii}|,
+  \qquad \gamma_k=\frac{ku}{1-ku},\ u=\varepsilon/2,
+\]
+the argument behind Rump's positive-definiteness test~\cite{rump2006}. If the
+factorization fails, $t$ is increased (Gershgorin is the last resort). The
+group sums carry $n^2\varepsilon\sum|C-Y|$, the length-$G$ sums
+$\gamma_{G+1}$ times their absolute values, and the result is rounded up. This
+is the post-processing idea of VSDP~\cite{jansson2008}. Against 50-digit
+\texttt{mpmath} references the bound was never below the exact value, and it is
+at most $5\times10^{-12}$ looser than the previous backward-error estimate.
+Since the bound holds for \emph{any} $Y$, an inaccurate or low-precision solve
+can only loosen it.
 
 \subsection{Batch sharding over devices}
 The batch is split over $D$ devices with \texttt{jax.shard\_map}: each device
@@ -219,7 +232,10 @@ $\to$ L1 $\to$ L1{+}AB $\to$ L2 (FP32, to \texttt{tol}). Each stage runs only on
 undecided instances. An instance is settled when its certified bound satisfies
 $b\le L+\delta$, which certifies that any quantum violation is below $\delta$;
 here $\delta=10^{-4}(L-L_{\min})$. Higher levels only lower the bound, so a
-settled instance needs no further stages.
+settled instance needs no further stages. A final \emph{polish} stage re-solves
+the borderline instances still undecided after the last level (bound within 1\,\%
+of the local range of $L$) with an interior-point solver (MOSEK or Clarabel) on
+single-threaded CPU processes; its dual $Y=-S$ goes through the same certificate.
 
 \subsection{Certificate reuse: walls and inner points}\label{sec:walls-method}
 Every certified instance is information about the \emph{same} convex set, so a
@@ -599,6 +615,32 @@ noise floor; resolving the remaining gaps needs FP64 re-solves of the candidate
 instances, and the census now adds the level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for
 3322) for instances still undecided after level 2.
 
+\paragraph{Polish stage and walls, 4096 instances.} Table~\ref{tab:polish}
+compares the FP64 ADMM polish with the interior-point polish, with and without
+walls (Section~\ref{sec:walls}). ADMM does not reach tol $10^{-9}$ on the
+borderline instances: the polish took 70--75\,\% of the run and left instances
+whose NPA bound equals $L$ unsettled, which inflated the candidate fraction. With
+the interior-point polish both configurations agree (5.42\,\%), the census is
+$3.0$--$3.5\times$ faster, and walls save 25\,\% of the wall time. Walls settle a
+third of the instances with no SDP, but avoid only 17\,\% of the level-$1{+}AB$
+and level-2 solves: most of what they settle, level~1 would settle cheaply.
+
+\begin{table}[t]\centering\small
+\caption{Census of 4096 3322 inequalities (correlators $+\,0.5\times$
+marginals), levels 1, $1{+}AB$, 2, laptop CPU as 6 JAX devices. Source: run log,
+labels \texttt{census-3322-lam0.5-\{nowalls,walls\}[-ipm]-4096}. The two
+interior-point runs ran with an uncommitted certificate change (bounds differ by
+$\sim10^{-12}$); to be re-run on a clean commit.}
+\label{tab:polish}
+\begin{tabular}{llcccc}\toprule
+Polish & Walls & Wall time & Polish solve & L1{+}AB / L2 solves & Candidates\\\midrule
+FP64 ADMM & no & 1258\,s & 932\,s & 2870 / 417 & 6.88\,\%\\
+FP64 ADMM & yes & 1108\,s & 777\,s & 2348 / 376 & 6.42\,\%\\
+MOSEK & no & \textbf{425\,s} & 6.2\,s & 2870 / 417 & \textbf{5.42\,\%}\\
+MOSEK & yes & \textbf{319\,s} & 4.4\,s & 2348 / 376 & \textbf{5.42\,\%}\\\bottomrule
+\end{tabular}
+\end{table}
+
 \subsection{Certificate reuse and the transfer LP}\label{sec:walls}
 \paragraph{Setup.} 3322, level $1{+}AB$, the $\lambda=0.5$ family. 4352
 instances were solved with MOSEK (tol $10^{-9}$) and certified; 4096 form the
@@ -680,9 +722,6 @@ LP is the main remaining per-instance cost. For comparison, MOSEK took
 \item \textbf{Embarrassingly parallel workload.} Running MOSEK on many cores is
   a valid baseline. Our claim must be efficiency on the \emph{same} hardware:
   bounds per second, per joule and per dollar.
-\item \textbf{$\lambda_{\max}$ error term} is a backward-error bound, not
-  interval arithmetic (VSDP-style verification~\cite{jansson2008} would make
-  it fully rigorous).
 \item \textbf{Several tables are not in the run log} (exploratory scripts);
   they will be re-run through the logged harness before publication.
 \item \textbf{Certificate reuse} is measured on one family ($\lambda=0.5$,
@@ -694,19 +733,25 @@ LP is the main remaining per-instance cost. For comparison, MOSEK took
 %======================================================================
 \section{Next steps}
 %======================================================================
+The plan for the PASC27 submission (\texttt{docs/PLAN\_PASC27.md}) shifts the
+story from raw throughput to three methods, each certified:
 \begin{enumerate}
-\item Re-run the T4 sweep with the same stall eviction for \texttt{eigh} and
-  the polynomial, compared at equal certified excess, and at $B=16$k--$64$k;
-  then V100, A100 and H100 (TF32 and FP16 tensor cores).
-\item Compaction of finished instances, and an \texttt{eigh} fallback for
-  instances that stall with the polynomial filter.
-\item Census: a final FP64 stage, the $\lambda$ family, and a full $\lambda$
-  sweep at scale.
-\item Batched certification (currently about 30\,\% of time on easy cases).
-\item Certificate reuse in the census: screen each stage's queue against the
-  walls of instances already certified; run the dense dual simplex batched in
-  JAX next to the wall ranking; measure on other families and on GPU.
+\item \textbf{Masked heterogeneous batching.} One moment-matrix template with a
+  per-instance row mask gives a different relaxation per instance in one batch.
+  Application: the exact moment-selection landscape of I3322, i.e.\ certified
+  bounds for every subset of the 21 level-2 words added to NPA level~1, reduced
+  by the symmetry of I3322 (order 8 in $G$). This is ground truth for heuristic
+  moment selection~\cite{flora2026}.
+\item \textbf{Two-sided certified census.} Walls (outer) and explicit quantum
+  strategies from a batched see-saw (inner), both reused across instances, with
+  the box residual of the transfer LP replaced by the no-signalling polytope and
+  Tsirelson cuts. Output: a certified atlas of the 3322 scenario. Fair baseline:
+  MOSEK with the same walls.
+\item \textbf{Certified mixed precision.} A per-instance precision ladder
+  (FP16/BF16 $\to$ FP32 $\to$ FP64) driven by FP64 certificates.
 \end{enumerate}
+Supporting experiment: a regime map of batched first-order methods against
+MOSEK as the moment matrix grows from 7 to 88 rows.
 
 \appendix
 \section{Reproduction}
