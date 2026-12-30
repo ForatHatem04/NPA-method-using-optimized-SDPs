@@ -233,3 +233,6 @@ cores, same instances and tolerance; instances/s vs n; a regime map, not a speed
   inequalities at k = 20 (prune a branch (In, Free) when its bound beta_{In ∪ Free} >= the
   best certified upper bound so far). First step: reconcile I3322 NPA2 (ours 0.2509397 vs
   Flora 0.25102173) — done, see HISTORY; cause not in the SDP definition; then stop.
+- 2026-12-31: Flora cross-check (2 h box): I3322 0.25102173 unexplained (their own code gives
+  0.2509397/0.2509425); (4,4,2,2) formulation matches theirs (3 I3422 liftings, 3e-9) -> B&B
+  comparison safe, but run on the 3 liftings since the 169 genuine inequalities are paywalled.

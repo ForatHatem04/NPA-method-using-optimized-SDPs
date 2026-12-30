@@ -883,6 +883,48 @@ study (40 candidates, 171 inequalities) has no ground truth. They report NPA2 = 
 for I3322 (correlator form) against our L2 = 0.2509398: conventions to reconcile. Waiting for
 a decision on the Phase 4 target (see `docs/PLAN_PASC27.md`).
 
+### 2026-12-31 · Flora et al. cross-check: their code run in isolation
+
+Time-boxed (2 h) per the user. Their repository (commit 5258006) was cloned into an empty
+folder and imported read-only; drivers in `scripts/flora_crosscheck/`.
+
+**1. I3322 at NPA2, as published.** Their code has no I3322 operator, so eq. (18) was built
+with their own `probability_word`/projector constructors (their CHSH builder uses the same
+⟨A_xB_y⟩ = p(00|xy) reading; NPA1 = 0.375 confirms it).
+
+| | Value |
+|---|---|
+| their code, NPA1, tol 1e-6 / 1e-9 | 0.3750001 / 0.3750000 |
+| their code, NPA2, tol 1e-6 (their default) / 1e-9 | **0.2509425** / **0.2509397** |
+| ours, L2 (MOSEK, Clarabel) | 0.2509397 |
+| published by them | 0.25102173 |
+
+Word list actually used: starting set I, B0–B2, A0–A2; adding set the 21 words
+`B0 B1, B0 B2, B1 B0, B1 B2, B2 B0, B2 B1, A0 B0, …, A2 A1` — the same set as our L2 rows
+7–27, and the reading of `_word_sort_key` from the previous entry was right. Their NPA2
+label matrix (154 labels) induces exactly our moment partition. Expanded objective: exactly
+eq. (18). Further hypotheses ruled out: all 2^11 sign patterns of eq. (18) (none gives
+0.25102173; the published signs give the closest value), and NPA2 with any one or two
+candidate words dropped (closest 0.2509804, −4.1e-5). **Unexplained** — their published
+number is not produced by their own code on their stated inequality. Recorded as such in
+the paper.
+
+**2. (4,4,2,2), NPA1 and NPA2, their code vs ours.** The paper does not list the 171
+inequalities; it cites Cruzeiro & Gisin (2019), whose coefficient file is a separate
+supplement (not in the arXiv source). The three I3422 liftings, which are entries of that
+list, are printed in the arXiv TeX, so those were used (Alice's 4th setting unused).
+
+| Inequality | local bound (ours / paper) | NPA1 ours − theirs | NPA2 ours − theirs | NPA1, NPA2 |
+|---|---|---|---|---|
+| I3422^(1) | 2 / 2 | −1.5e-10 | +1.9e-9 | 2.5000000, 2.4142136 |
+| I3422^(2) | 1 / 1 | −1.5e-9 | +3.1e-9 | 1.4843135, 1.3062648 |
+| I3422^(3) | 2 / 2 | +1.9e-9 | +6.4e-11 | 2.5412415, 2.4364917 |
+
+Same 49-word NPA2 basis (40 candidates), identical moment partition (505 labels), values
+equal to solver tolerance (MOSEK, 1e-9). The branch-and-bound comparison is therefore safe
+on the formulation side. Limitation: the 169 genuine four-setting inequalities are not
+available to us (paywalled supplement), so the B&B test uses these three liftings.
+
 ### 2026-12-30 · I3322 level-2 value: ours 0.2509397 vs Flora et al. 0.25102173
 
 Decision (user): Phase 3 passed on the sound rule; the headline is the two-sided atlas

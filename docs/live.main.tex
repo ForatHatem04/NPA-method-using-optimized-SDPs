@@ -783,9 +783,15 @@ story from raw throughput to three methods, each certified:
   certified timing benchmark, and test branch and bound on their (4,4,2,2) study,
   which has no ground truth. Note: for I3322 we obtain $0.2509397$ at level~2
   (MOSEK and Clarabel agree; our level~3, $0.2508756$, matches the published
-  $0.25087556$~\cite{pal2010}), while~\cite{flora2026} report $0.25102173$; the
-  difference is not explained by the word set, the operator identities, the
-  form of the inequality or their solver tolerance.
+  $0.25087556$~\cite{pal2010}), while~\cite{flora2026} report $0.25102173$. This
+  difference is unexplained: their own code, run by us on their stated
+  inequality, builds the same 28-word moment matrix (identical moment
+  partition) and returns $0.2509397$ (MOSEK tolerance $10^{-9}$;
+  $0.2509425$ at their default $10^{-6}$). No sign variant of the inequality
+  and no basis with one or two candidate words removed reproduces it. On three
+  (4,4,2,2) inequalities from the list they use~\cite{cruzeiro2019} (the
+  $I_{3422}$ liftings), their code and ours agree at NPA1 and NPA2 to
+  $3\times10^{-9}$.
 \item \textbf{Two-sided certified census.} Walls (outer) and explicit quantum
   strategies from a batched see-saw (inner), both reused across instances, with
   the box residual of the transfer LP replaced by the no-signalling polytope and
