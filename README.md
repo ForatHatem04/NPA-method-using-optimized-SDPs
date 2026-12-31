@@ -15,8 +15,10 @@ multi-threaded kernel, NumPy and JAX versions), and an ADMM that runs the whole 
   Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755.
 - Quantum values of 3 x 1,000,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
   in 77, 32 and 29 s; 88 of the 3,000,000 stay open.
-- 11, 20, 47 and 120 times more certified bounds per second than Clarabel at n = 16, 28, 52 and 88, and
-  tighter. Values agree with MOSEK to about 1e-9 at tolerance 1e-9 (62 instances).
+- 3.8, 3.5, 2.2, 2.1 and 1.2 times more certified bounds per second than MOSEK at n = 7, 16, 28, 52 and 88
+  (MOSEK in the dual form it recommends, one process per core), and 4 to 200 times more than Clarabel.
+  Values agree with MOSEK to about 1e-9 at tolerance 1e-9 (1,020 instances).
+- On a Tesla T4 the interior point is 2 to 5 times faster than the ADMM and 5 to 12 times slower than the laptop (FP64 is slow on a T4).
 
 Headline metric: certified bounds per second (and per joule) at a fixed accuracy.
 

@@ -819,6 +819,23 @@ values certified. True count: 219 with an advantage, 3874 without, 3 open. So 51
 - The atlas label check compared level-3 results with level 2; 43 "wrong labels" were instances where level 2
   itself is misleading. The check now separates the two.
 
+### 2026-12-31 (evening) · MOSEK with a licence, first GPU timing, faster kernels
+
+- **MOSEK, timed fairly.** First run, moment form: ours 5 to 29 times faster. That was a weak baseline. In the dual form, with
+  one equation per free moment and the model reused, MOSEK is 1.1 to 33 times faster than in the moment form, and at n = 88 it
+  was level with our kernel (58.8 against 55.4 bounds/s). `bench/solvers.py` now uses the dual form (`mosek`) and keeps the other as `mosek-moment`.
+- **Native kernel** 1.2 times faster at n = 16 and 28, 1.4 at 52, 1.4 to 1.5 at 88: only the trailing block of X^-1 F_l Z that later groups read is
+  computed (row order chosen for it, `row_order`), the inner loops keep their sums in registers, and the solves read the factor where
+  LAPACK leaves it. Now 3.8, 3.5, 2.2, 2.1 and 1.2 times MOSEK. Tried and dropped: sorting groups by size, a smallest-size-first row order.
+- Checked: all 271,632 lattice intervals agree between the old and the new kernel (32.4 s against 34.9 s); the three
+  atlas runs of 1,000,000 settle the same fractions and are 6 to 10 % faster. The stored files are the earlier runs.
+- **MOSEK values**: 1,020 instances at tolerance 1e-9, none below our proven lower bounds, largest excess 1.4e-8.
+- **T4** (`regime/gpu_tesla_t4.json`, `precision/gpu_tesla_t4.json`): 13,634, 3,839, 701 and 47.5 certified bounds/s at n = 7, 16, 28, 52; the first
+  version gave 7,644, 1,612, 345 and 36.4 (commit 2ee4676). What helped: step lengths from an FP32 eigenvalue (46 ms against 4 ms per batch of
+  4,096 at n = 16), groups padded in size classes, the last quarter of a batch regrouped, FP32 start for n <= 32. The T4 stays 5 to 12 times slower than the M4 kernel.
+- A bug found on the way: after the FP32 phase the dual residual can be 1e-3, and the stop test at a target counted it once although the
+  certificate may lose it in every direction. 2 of 300 instances stopped without a proof (the certificate rejected them). The test now counts it fully.
+
 ---
 
 ## Open issues

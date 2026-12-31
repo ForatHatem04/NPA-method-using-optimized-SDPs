@@ -305,12 +305,20 @@ $15\,\%$ of the iterations.
 
 \paragraph{Native kernel.} Each thread solves its own instance. The Schur matrix is formed from the sparsity of
 the $F_k$, $M_{kl}=\sum_{(i,j)\in k}(X^{-1}F_lZ)_{ij}$ with one rank-one update per entry of group $l$: $n^4$
-multiply--adds for all groups together, against $m^2n^2$ for $VV^\top$. On the Apple~M4 this also avoids the matrix
+multiply--adds for all groups together, against $m^2n^2$ for $VV^\top$. Because $M$ is symmetric, only $k\ge l$ is needed.
+Number the groups by the first row in which they appear: as every $F_k$ is symmetric, all groups $k\ge l$ then lie in the
+trailing block that starts at the first row of group $l$, and only that block of $X^{-1}F_lZ$ is computed. A greedy row order
+(next the row that starts the fewest new groups) leaves $0.58$ to $0.69\,n^4$. On the Apple~M4 this also avoids the matrix
 unit that the cores of a cluster share: with all cores busy, each solve of the NumPy version takes $2$ to $4$ times longer. The
 kernel is compiled on first use; its output is certified like that of any solver.
 
 \paragraph{Mixed precision.} The native kernel iterates in FP32 until the relative gap is below $10^{-2}$ and
 continues in FP64 from that state. A target proven in FP32 with a margin for its rounding needs no FP64 iteration at all.
+
+\paragraph{GPU version.} The JAX version runs the whole batch in one compiled loop. Groups are padded within at most four
+classes of similar size, which cuts the padding of the Schur products from $2$--$4\times$ to $1.0$--$1.1\times$ for $n\le52$.
+Step lengths need few digits, so their eigenvalue is always computed in FP32. When a quarter of the batch is unfinished it is
+regrouped into a smaller batch, and the rare instances that fail after the FP32 phase are solved on the host.
 
 \subsection{Row masks}\label{sec:masks}
 Instance $i$ may use only a set $S_i$ of the template's rows. Its cone is
@@ -994,34 +1002,44 @@ All runs in this section are on one laptop (Apple M4, 4 performance and 6 effici
 \subsection{Solvers on the same instances}\label{sec:solvers}
 Table~\ref{tab:regime} compares the solvers on the same random 3322 instances. Every dual goes
 through the same certificate, which is included in the time. Clarabel is called through its own
-API on the small moment-form SDP, without a modelling layer (through CVXPY it is 7--20\,\%
-slower at $n=16$ and $28$). The native interior-point kernel is the fastest and the tightest at every size:
-11, 20, 47 and 120 times the
-throughput of Clarabel at $n=16$, $28$, $52$ and $88$. ADMM is
-35 times slower at $n=16$ and 12 times at $n=88$, with bounds four to six orders of magnitude looser.
+API on the small moment-form SDP, without a modelling layer, and MOSEK through its task API. Both build their model once
+per process and only change the objective between instances. The native interior-point kernel is the fastest at every
+size. Against MOSEK the factor falls from 3.8 at $n=7$ to 2.1 at $n=52$ and 1.2 at $n=88$; against Clarabel it grows from
+3.7 to 200. ADMM is 41 times slower than the native kernel at $n=16$ and 13 times at $n=88$, with bounds four to five
+orders of magnitude looser.
 \begin{table}[t]\centering\small
 \caption{Certified bounds per second (10 threads or processes) and median certified excess over the best
 proven lower bound, relative. Interior-point tolerance $10^{-8}$; ADMM in FP32 to $10^{-5}$, at
-most 5000 iterations, compaction. Source: \texttt{regime/cpu\_m4.json}.}
+most 5000 iterations, compaction. MOSEK in the dual form. Source: \texttt{regime/cpu\_m4.json}.}
 \label{tab:regime}
-\begin{tabular}{lrrcrrcrc}\toprule
-& & \multicolumn{2}{c}{Interior point, native} & NumPy & \multicolumn{2}{c}{Clarabel} & \multicolumn{2}{c}{ADMM (ours)}\\
-\cmidrule(lr){3-4}\cmidrule(lr){5-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
-Level & $n$ & bounds/s & excess & bounds/s & bounds/s & excess & bounds/s & excess\\\midrule
-$1$ & 7 & 74\,178 & \sci{1.0}{-9} & 23\,999 & 16\,764 & \sci{8.5}{-9} & 6\,589 & \sci{5.9}{-6}\\
-$1{+}AB$ & 16 & 20\,574 & \sci{1.6}{-9} & 5\,313 & 1\,894 & \sci{3.2}{-9} & 589 & \sci{3.5}{-5}\\
-$2$ & 28 & 3\,675 & \sci{1.0}{-9} & 639 & 187 & \sci{1.6}{-8} & 108 & \sci{8.5}{-5}\\
-$1{+}AB{+}AAB{+}ABB$ & 52 & 447 & \sci{3.8}{-10} & 29.7 & 9.5 & \sci{9.3}{-8} & 20.3 & \sci{1.6}{-4}\\
-$3$ & 88 & 55.7 & \sci{1.9}{-9} & 3.6 & 0.5 & \sci{4.7}{-7} & 4.5 & \sci{1.2}{-3}\\
+\begin{tabular}{rrcrcrcrc}\toprule
+& \multicolumn{2}{c}{Interior point, native} & \multicolumn{2}{c}{MOSEK} & \multicolumn{2}{c}{Clarabel} & \multicolumn{2}{c}{ADMM (ours)}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+$n$ & bounds/s & excess & bounds/s & excess & bounds/s & excess & bounds/s & excess\\\midrule
+7 & 73\,108 & \sci{1.0}{-9} & 19\,189 & \sci{3.5}{-9} & 19\,740 & \sci{8.5}{-9} & 7\,452 & \sci{5.9}{-6}\\
+16 & 24\,338 & \sci{1.6}{-9} & 6\,932 & \sci{1.0}{-9} & 2\,068 & \sci{3.2}{-9} & 600 & \sci{3.5}{-5}\\
+28 & 4\,452 & \sci{1.1}{-9} & 1\,997 & \sci{5.3}{-10} & 191 & \sci{1.6}{-8} & 113 & \sci{8.5}{-5}\\
+52 & 591 & \sci{4.2}{-10} & 283 & \sci{2.2}{-10} & 9.7 & \sci{9.0}{-8} & 19.8 & \sci{1.4}{-4}\\
+88 & 77.2 & \sci{1.6}{-9} & 66.3 & \sci{1.5}{-9} & 0.4 & \sci{4.7}{-7} & 5.9 & \sci{5.1}{-4}\\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{MOSEK.} No licence was available on this machine, so there is no timing. For values, 62 random instances
-(levels 1, $1{+}AB$ and 2) were solved on MOSEK's public demonstration server at tolerance $10^{-9}$. Its certified dual bounds are never below our
-proven lower bounds and exceed them by at most \sci{3.5}{-8} (relative).
+\paragraph{MOSEK.} The formulation decides the comparison. In the moment form (maximize over $y$ with $F_0+\sum_k y_kF_k=X$
+as $n(n{+}1)/2$ equations) MOSEK reaches 1.1, 1.6, 2.8, 7.6 and 33 times fewer bounds per second at $n=7$, $16$, $28$, $52$ and
+$88$ than in the dual form with one equation per free moment, which its modelling guide recommends. Table~\ref{tab:regime}
+uses the dual form. Median excesses of the two interior-point codes are close; the 99th percentile of ours is 2 to 15 times
+smaller. For values, 1020 random instances ($n=7$ to $52$) were solved by both at tolerance $10^{-9}$: MOSEK's
+certified dual bounds are never below our proven lower bounds and exceed them by at most \sci{1.4}{-8} (relative).
 
-\paragraph{Precision.} Relative to FP64 only, FP32 iterations up to a gap of $10^{-2}$ change the solve throughput by $+3\,\%$, $+9\,\%$, $+5\,\%$, $+24\,\%$, $-14\,\%$ at $n=7$, $16$, $28$, $52$ and $88$. Staying in FP32 longer
+\paragraph{GPU.} On a Tesla T4 the JAX version certifies 13\,634, 3\,839, 701 and 47.5 bounds per second at $n=7$, $16$, $28$ and
+$52$ on the instances of Table~\ref{tab:regime}, 2.1, 2.7, 4.7 and 2.7 times the ADMM on the same GPU, whose bounds are four to five orders of
+magnitude looser. The native kernel on the laptop is 5.4, 6.3, 6.4 and 12 times faster than this GPU. The T4 runs FP64 at $1/32$
+of its FP32 rate, which is the worst case for an interior-point method: the FP32 start raises its solve throughput by $28\,\%$, $26\,\%$ and
+$17\,\%$ at $n=7$, $16$ and $28$ and lowers it at $n=52$, where it is switched off. Devices with fast FP64 have not been measured.
+Source: \texttt{regime/gpu\_tesla\_t4.json}, \texttt{precision/gpu\_tesla\_t4.json}.
+
+\paragraph{Precision.} Relative to FP64 only, FP32 iterations up to a gap of $10^{-2}$ change the solve throughput by $+2\,\%$, $+13\,\%$, $+7\,\%$, $+20\,\%$, $-9\,\%$ at $n=7$, $16$, $28$, $52$ and $88$. Staying in FP32 longer
 costs more iterations than it saves, so the kernel switches early and uses FP64 only for $n>60$. Every target proven in FP32 at this setting was
 confirmed by the FP64 certificate.
 
@@ -1152,8 +1170,8 @@ instance could move up in place, makes that stage $1.6\times$ slower than in its
   \S\ref{sec:solvers} used the backward-error allowance; on 2048 test instances ($n=5$ to $28$)
   the proven bound differs by at most \sci{1.3}{-11} (relative).
 \item \textbf{New results are from one laptop} (Apple M4, 16\,GB). The JAX
-  interior-point backend is tested on CPU only; no GPU timing of it exists yet (\texttt{notebooks/ipm\_gpu.ipynb} runs it). MOSEK was compared by
-  value only; the timing reference is Clarabel.
+  interior-point backend is timed on one GPU, a T4, whose FP64 rate is $1/32$ of its FP32 rate. The timings of
+  \S\ref{sec:lattice} and later were taken before the last kernel improvement; a repetition was 6--10\,\% faster, with no contradiction.
 \item \textbf{Hardware assumptions of the proofs.} IEEE~754 arithmetic with rounding to nearest and
   BLAS without Strassen-type products.
 \item \textbf{Several tables are not in the run log} (exploratory scripts):
@@ -1185,8 +1203,8 @@ instance could move up in place, makes that stage $1.6\times$ slower than in its
 \item \textbf{Finish the census.} Level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for 3322,
   89 for CGLMP$_3$) and level 3, then a $\lambda$ sweep at scale with the FP64
   polish stage, so hierarchy gaps above level~2 are measured, not extrapolated.
-\item \textbf{Interior point on GPUs.} Time \texttt{solvers.ipm\_jax} on the T4, A100 and H100 (FP64) against
-  the ADMM table of \S\ref{sec:crossdevice}.
+\item \textbf{Interior point on GPUs.} Time \texttt{solvers.ipm\_jax} on an A100 or H100, whose FP64 rate is half
+  the FP32 rate. The T4 is slower than a laptop CPU for this method (\S\ref{sec:solvers}).
 \item \textbf{Certified early stop on GPU.} The census already stops an instance
   once its bound reaches $L+\delta$; that rule has never been timed on an L4 or
   A100, and it should be the largest remaining census gain for the FP16 screen,
