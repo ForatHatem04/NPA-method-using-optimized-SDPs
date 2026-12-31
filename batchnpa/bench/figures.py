@@ -65,7 +65,7 @@ def lattice(plt):
 def regime(plt):
     f = ROOT / "regime/cpu_m4.json"
     rows = json.loads(f.read_text())["rows"]
-    names = {"ipm": ("BatchNPA interior point", BLUE), "clarabel": ("Clarabel (direct API)", ORANGE),
+    names = {"native": ("BatchNPA interior point", BLUE), "clarabel": ("Clarabel (direct API)", ORANGE),
              "admm": ("BatchNPA ADMM", AQUA)}
     fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9), gridspec_kw={"wspace": 0.28})
     for key, (label, c) in names.items():
@@ -78,7 +78,7 @@ def regime(plt):
         ax.set_xticks(t, [str(v) for v in t])
         ax.minorticks_off()
         ax.set_xlabel("moment-matrix size n (3322, levels 1 to 3)")
-    a.set(ylabel="certified bounds per second", title="Throughput, 8 processes, Apple M4")
+    a.set(ylabel="certified bounds per second", title="Throughput, all cores of an Apple M4")
     b.set(ylabel="median certified excess (relative)", title="Tightness of the certified bound")
     a.legend(loc="lower left", fontsize=9)
     _save(fig, "regime")
@@ -86,7 +86,7 @@ def regime(plt):
 
 def validation(plt):
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6), sharey=True, gridspec_kw={"wspace": 0.08})
-    for ax, key, title in ((axes[0], "ipm", "Interior point"), (axes[1], "admm", "ADMM")):
+    for ax, key, title in ((axes[0], "native", "Interior point"), (axes[1], "admm", "ADMM")):
         r = list(csv.DictReader(open(ROOT / f"validation/instances_{key}.csv")))
         k = np.array([int(x["k"]) for x in r])
         e = np.maximum(np.array([float(x["error"]) for x in r]), 1e-11)

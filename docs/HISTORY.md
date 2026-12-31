@@ -803,6 +803,22 @@ certificates apply unchanged (with the other order they verify to 29.2 instead o
 before and 82.3 s after the early-stop fix, 273 and 222 undecided; the atlas pipeline 3.1 s with quantum
 values certified. True count: 219 with an advantage, 3874 without, 3 open. So 51 of the 273 were wrong.
 
+### 2026-12-31 (later) · Native kernels, shared primal-dual start, one million instances
+
+- `native/ipm.c` (+ `ipm_kernel.h`, templated on precision) and `native/seesaw.c`, compiled on first use, with a
+  NumPy/JAX fallback. `solvers/ipm_native.py` computes the analytic center once per template.
+- Why native: with all cores busy each NumPy solve took 1.4 instead of 0.6 ms (1+AB), 10.3 instead of 3.8 ms
+  (level 2) and 224 instead of 54 ms (n = 52), because Accelerate's matrix products share one unit per core cluster.
+- Subset lattice 35 s (174 s before, 485 s with Clarabel); 4,096 census instances 0.60 s (3.1 s before, 82 s with ADMM);
+  1,000,000 instances 77, 32 and 29 s.
+- JAX version: same start, Schur matrix without scatter operations, Lanczos step lengths. A truncated Lanczos run
+  missed the smallest eigenvalue on about 1 % of the instances; it now runs all n steps for n <= 32 and
+  backtracks when an iterate leaves the cone. 5 times faster than before at level 2 on a CPU; not timed on a GPU.
+- MOSEK adapter in `bench/solvers.py` had never run and read the dual with the wrong sign (valid but useless
+  bounds, 45.9 for I3322). Fixed and checked on MOSEK's public server: 62 instances agree.
+- The atlas label check compared level-3 results with level 2; 43 "wrong labels" were instances where level 2
+  itself is misleading. The check now separates the two.
+
 ---
 
 ## Open issues

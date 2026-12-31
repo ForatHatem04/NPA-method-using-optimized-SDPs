@@ -5,14 +5,14 @@
  "solver": "native",
  "workers": 10,
  "tol": 1e-10,
- "wall_s_this_run": 36.31974450100097,
- "worker_s_total": 357.02512385305454,
- "sdp_per_worker_s": 761.445012793808,
- "re_solved": 223,
+ "wall_s_this_run": 34.88614258398593,
+ "worker_s_total": 343.61942188066314,
+ "sdp_per_worker_s": 791.2154630608196,
+ "re_solved": 245,
  "crossed_intervals": 0,
  "width": {
-  "median": 1.9077872615014257e-10,
-  "p99": 2.5063827399640653e-08,
-  "max": 2.481222363126534e-07
+  "median": 1.9117221694564535e-10,
+  "p99": 2.4710138961658867e-08,
+  "max": 1.651141570691017e-07
  }
 }

@@ -4,18 +4,19 @@ BatchNPA solves thousands of NPA semidefinite programs at once and returns a
 **certified upper bound** on the quantum value of each Bell inequality. All
 instances in a batch share one moment-matrix structure; only the Bell
 coefficients change. Two batched solvers are included: an interior-point method that
-returns a **proven interval** (lower and upper bound) for every instance, and an ADMM
-that runs the whole batch through one compiled kernel in reduced precision.
+returns a **proven interval** (lower and upper bound) for every instance (native
+multi-threaded kernel, NumPy and JAX versions), and an ADMM that runs the whole batch through one compiled kernel in reduced precision.
 
 ![Throughput and tightness](results/pasc27/figures/regime.png)
 
 **Results** (one Apple M4 laptop; details in [docs/PASC27.md](docs/PASC27.md)):
 
-- All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 174 s.
+- All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 35 s.
   Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755.
-- Quantum values of 3 x 100,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
-  in 71, 26 and 21 s, with no wrong label against independent level-2 intervals.
-- 3 to 7 times more certified bounds per second than Clarabel for n = 16 to 88, and tighter.
+- Quantum values of 3 x 1,000,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
+  in 77, 32 and 29 s; 88 of the 3,000,000 stay open.
+- 11, 20, 47 and 120 times more certified bounds per second than Clarabel at n = 16, 28, 52 and 88, and
+  tighter. Values agree with MOSEK to about 1e-9 at tolerance 1e-9 (62 instances).
 
 Headline metric: certified bounds per second (and per joule) at a fixed accuracy.
 
@@ -72,7 +73,7 @@ from batchnpa.builder import (I3322_SCENARIO, build_moment_structure, i3322, lev
                               mask_from_words, objective_matrices)
 from batchnpa.builder.objectives import cg_group_map
 from batchnpa.certify import certify_batch, certify_lower
-from batchnpa.solvers.ipm import BatchedIPM
+from batchnpa.solvers.ipm_native import make_ipm
 
 ms = build_moment_structure(I3322_SCENARIO, "2")
 cg = np.tile(i3322(), (3, 1))
@@ -80,7 +81,7 @@ C, offset = objective_matrices(ms, cg)
 A = lambda x: (0, x, 0)
 mask = np.stack([level_mask(ms, "1+AB"), level_mask(ms, "2"),
                  mask_from_words(ms, "1", [(A(0), A(1)), (A(1), A(0))])])
-solver = BatchedIPM(ms, tol=1e-9)
+solver = make_ipm(ms, tol=1e-9)                 # C kernel in threads; NumPy without a compiler
 res = solver.solve(C, offset, mask)
 upper = certify_batch(ms, C, offset, res.Y, mask=mask)["bound"]
 lower = certify_lower(ms, cg @ cg_group_map(ms), offset, res.y, solver.G0, solver.mu0, mask)
@@ -138,10 +139,12 @@ test (`certify/verified.py`), the sums carry Higham's γ_k bounds, and the round
 included. The assumptions are IEEE 754 arithmetic and a BLAS without Strassen-type products.
 `certify_lower` proves lower bounds on the relaxation in the same way.
 
-**Interior point** (`solvers/ipm.py`, JAX version `solvers/ipm_jax.py`). All instances share a
-strictly feasible moment matrix Γ₀. Starting there, the primal iterate stays feasible, so it
-is a lower bound at any time. The Schur matrix is a Gram matrix V Vᵀ, formed with one matrix
-product and one rank-k update per iteration, and 11 to 14 iterations are typical.
+**Interior point** (`solvers/ipm_native.py` with the C kernel in `native/`, `solvers/ipm.py` in
+NumPy, `solvers/ipm_jax.py` for GPUs). All instances share one feasible set, so they share its
+analytic center X_c. Because <F_k, X_c⁻¹> = 0 there, X_c and t X_c⁻¹ − C are strictly feasible for the
+primal and the dual of *every* objective C. Every iterate therefore carries a lower and an upper
+bound, and an instance can stop as soon as a target is proven. 9 to 12 iterations are typical. The C
+kernel is compiled on first use with the system compiler and starts in FP32.
 
 **Row masks** (`builder/masks.py`). `solve(..., mask=m)` restricts instance i to the rows with
 `m[i, j] = True`, in both solvers and in the certificate, so one batch can hold relaxations of
@@ -182,14 +185,15 @@ require malformed certificates to be rejected.
 ```
 batchnpa/
   builder/   reduce.py, operators.py, moment.py, objectives.py, masks.py
-  solvers/   ipm.py, ipm_jax.py (interior point), admm_jax.py, admm_numpy.py, polyproj.py,
-             common.py, reference.py
+  solvers/   ipm_native.py, ipm.py, ipm_jax.py (interior point), admm_jax.py, admm_numpy.py,
+             polyproj.py, common.py, reference.py
+  native/    C kernels (interior point, see-saw), compiled on first use
   certify/   bounds.py (upper), inner.py (lower), verified.py (Rump's Cholesky test)
   screen/    certificate reuse: walls, orbits, transfer LP, see-saw strategies
   lattice/   moment selection: symmetry, certified values of all subsets, exact checks
   hierarchy.py, check_hierarchy.py   exact rational certificates
   parallel/  devices.py (CPU/GPU device sharding)
-  bench/     atlas, solvers, validate_masks, escalate, open_cases, figures (PASC27);
+  bench/     atlas, solvers, precision, validate_masks, mosek_check, escalate, open_cases, figures;
              run, sweep, census, compare, replay, cpu_baseline, safety, energy, roofline, runlog
   pilot/     CHSH level-1 pilot with exact certificates (see below)
 bench_remote/  Modal app, Colab/Kaggle notebook, Slurm script
