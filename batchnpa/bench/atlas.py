@@ -16,9 +16,11 @@ An instance is settled when upper - lower <= eps = delta (L - L_min). Stages:
   sdp_1AB   certified 1+AB bound: settles every instance without an advantage;
   seesaw    a few qubit restarts for the instances that may have one;
   sdp_2     certified level-2 bound;
-  seesaw+   many qubit restarts, then qutrits, for what is still open (one pass at the end).
+  seesaw+   many restarts in local dimension 2, 3, 4 for what is still open (one pass at the end).
 
-Instances open after all stages have a gap between qutrits and level 2, as I3322 does; they
+Every stage stops an instance as soon as its proof suffices: an SDP when its certified bound
+falls below lower + eps, a see-saw when its value reaches upper - eps / 2. Instances open after all
+stages have a gap between dimension 4 and level 2, as I3322 does; they
 are ranked by that gap.
 
 --truth also solves every instance at both levels (not counted in the times) to check the
@@ -34,34 +36,36 @@ from pathlib import Path
 
 import numpy as np
 
-_A: dict = {}
+class Bounds:
+    """Certified level bounds for batches of CG vectors (native kernel in threads, or NumPy)."""
 
+    def __init__(self, sc, tol, threads):
+        from ..builder import build_moment_structure
+        from ..solvers.ipm_native import make_ipm
+        self.threads = threads
+        self.ms = {lvl: build_moment_structure(sc, lvl) for lvl in ("1+AB", "2")}
+        self.ipm = {lvl: make_ipm(ms, tol, threads=threads) for lvl, ms in self.ms.items()}
 
-def _init(tol):
-    from ..builder import I3322_SCENARIO, build_moment_structure
-    from ..solvers.ipm import BatchedIPM
-    for lvl in ("1+AB", "2"):
-        ms = build_moment_structure(I3322_SCENARIO, lvl)
-        _A[lvl] = (ms, BatchedIPM(ms, tol))
-
-
-def _sdp(job):
-    from ..builder import objective_matrices
-    from ..builder.objectives import cg_group_map
-    from ..certify import certify_batch, certify_lower
-    lvl, cg = job
-    ms, ipm = _A[lvl]
-    C, off = objective_matrices(ms, cg)
-    r = ipm.solve(C, off)
-    up = certify_batch(ms, C, off, r.Y, workers=1)["bound"]
-    return certify_lower(ms, cg @ cg_group_map(ms), off, r.y, ipm.G0, ipm.mu0), up
-
-
-def sdp(pool, lvl, cg, chunk):
-    if len(cg) == 0:
-        return np.zeros(0), np.zeros(0)
-    r = list(pool.map(_sdp, [(lvl, cg[s:s + chunk]) for s in range(0, len(cg), chunk)]))
-    return tuple(np.concatenate(x) for x in zip(*r))
+    def __call__(self, lvl, cg, target=None, lower=False, chunk=8192):
+        """Upper bounds, stopping at ``target`` where that is proven; or (lower, upper)."""
+        from ..builder import objective_matrices
+        from ..builder.objectives import cg_group_map
+        from ..certify import certify_batch, certify_interval
+        ms, ipm = self.ms[lvl], self.ipm[lvl]
+        lo, up = np.empty(len(cg)), np.empty(len(cg))
+        for s in range(0, len(cg), chunk):
+            q = slice(s, s + chunk)
+            C, off = objective_matrices(ms, cg[q])
+            if hasattr(ipm, "solve_groups"):
+                r = ipm.solve(C, off, target=None if target is None else target[q])
+            else:
+                r = ipm.solve(C, off)
+            if lower:
+                lo[q], up[q] = certify_interval(ms, C, cg[q] @ cg_group_map(ms), off, r.y, r.Y, ipm.G0, ipm.mu0,
+                                                workers=self.threads)
+            else:
+                up[q] = certify_batch(ms, C, off, r.Y, workers=self.threads, chunk=256)["bound"]
+        return (lo, up) if lower else up
 
 
 def seeds(sc):
@@ -94,7 +98,7 @@ def main(argv=None):
     p.add_argument("--delta", type=float, default=1e-4)
     p.add_argument("--restarts", type=int, default=6)
     p.add_argument("--iters", type=int, default=40)
-    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")
     p.add_argument("--K", default="64,256,1024")
     p.add_argument("--no-walls", action="store_true")
     p.add_argument("--truth", action="store_true")
@@ -104,7 +108,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     import multiprocessing as mp
     import os
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
     from ..solvers.reference import THREAD_ENV
     os.environ.update({k: "1" for k in THREAD_ENV})
     import jax
@@ -114,7 +118,7 @@ def main(argv=None):
     from ..certify.verified import gamma
     from ..screen.geometry import cg_to_corr
     from ..screen.library import Library, safe_sum_down, settle
-    from ..screen.seesaw import seesaw, strategy_points
+    from ..screen.seesaw import seesaw_native, strategy_points
 
     s_cg, s_names = seeds(sc)
     cg = (correlator_marginal_batch(sc, args.n, args.lam, seed_base=args.seed) if args.family == "mixed"
@@ -126,16 +130,17 @@ def main(argv=None):
     L = vals.max(1) - 4 * gamma(cg.shape[1] + 2) * np.abs(cg).sum(1)       # proven
     eps = args.delta * (vals.max(1) - vals.min(1))
     Ks = tuple(int(k) for k in args.K.split(","))
+    args.workers = args.workers or os.cpu_count() or 1
     lib = Library.empty(sc)
-    pool = ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn"), initializer=_init,
-                               initargs=(args.tol,))
-    list(pool.map(_sdp, [("2", cg[:1])] * (2 * args.workers)))              # start-up, not timed
+    bounds = Bounds(sc, args.tol, args.workers)
+    bounds("1+AB", cg[:2]), bounds("2", cg[:2])                              # start-up, not timed
+    pool = None
+    if not args.no_walls:                                                   # the wall LPs are Python
+        pool = ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn"))
+        list(pool.map(abs, range(4 * args.workers)))
     d0, d, err = cg_to_corr(sc, cg)
-    shape = {"seesaw": 64, "seesaw+": 8}                                    # see-saw batch shapes
-    plans = {"seesaw": [(2, args.restarts, args.iters)], "seesaw+": [(2, 48, 200), (3, 32, 200)]}
-    for key, plan in plans.items():                                          # compile
-        for dim, r, it in plan:
-            seesaw(sc, d[:2].repeat(shape[key], 0), dim, r, it, chunk=shape[key])
+    plans = {"seesaw": [(2, args.restarts, args.iters)], "seesaw+": [(2, 48, 200), (3, 48, 200), (4, 24, 200)]}
+    seesaw_native(sc, d[:2])
 
     lo, up = L.copy(), np.full(N, np.inf)
     names_st = ["walls", "sdp_1AB", "seesaw", "sdp_2", "seesaw+"]
@@ -161,11 +166,14 @@ def main(argv=None):
                 break
 
             def run():
-                # padded to a multiple of shape[key]: one compiled shape
-                q = np.concatenate([d[rest], np.zeros((-len(rest) % shape[key], d.shape[1]))])
-                Psi, A, B, _ = (x[: len(rest)] for x in
-                                seesaw(sc, q, dim, r, it, seed=seed + dim, chunk=shape[key]))
-                return strategy_points(Psi, A, B)
+                # good enough: within half of eps of the certified upper bound
+                enough = up[rest] - 0.5 * eps[rest] - d0[rest]
+                Psi, A, B, _ = seesaw_native(sc, d[rest], dim, r, it, seed=seed + dim, enough=enough,
+                                             threads=args.workers)
+                parts = [slice(q, q + 256) for q in range(0, len(rest), 256)]
+                with ThreadPoolExecutor(args.workers) as ex:
+                    y, e = zip(*ex.map(lambda q: strategy_points(Psi[q], A[q], B[q]), parts))
+                return np.concatenate(y), np.concatenate(e)
             y, e = timed(key, run)
             v = (d[rest] * y).sum(1)
             m = np.abs(d[rest]).sum(1) * e + 4 * gamma(17) * (np.abs(d[rest]) * np.abs(y)).sum(1)
@@ -188,7 +196,7 @@ def main(argv=None):
         found = []
 
         def bound(lvl, key, rest):
-            _, u = timed(key, lambda: sdp(pool, lvl, cg[rest], 16 if lvl == "1+AB" else 4))
+            u = timed(key, lambda: bounds(lvl, cg[rest], lo[rest] + eps[rest]))
             up[rest] = np.minimum(up[rest], u)
             n_sdp[lvl] += len(rest)
             return mark(rest, key)
@@ -224,14 +232,15 @@ def main(argv=None):
            "fraction_quantum_value_certified": frac(stage >= 0), "fraction_open": frac(stage < 0),
            "curve": curve}
     if args.truth:
-        l1, u1 = sdp(pool, "1+AB", cg, 16)
-        l2, u2 = sdp(pool, "2", cg, 4)
+        l1, u1 = bounds("1+AB", cg, lower=True)
+        l2, u2 = bounds("2", cg, lower=True)
         out["truth"] = {
             "contradictions": int((lo > u2).sum() + (l2 > u1).sum() + (up < L).sum()),
             "wrong_no_advantage_labels": int(((up <= L + eps) & (l2 > L + eps)).sum()),
             "level2_interval_max": float(((u2 - l2) / eps * args.delta).max()),
             "fraction_1AB_exact": frac(l1 - u2 <= eps), "fraction_1AB_not_exact": frac(l1 - u2 > eps)}
-    pool.shutdown()
+    if pool is not None:
+        pool.shutdown()
     rel = (up - lo) / (vals.max(1) - vals.min(1))
     order = [i for i in np.argsort(-np.where(stage < 0, rel, 0)) if stage[i] < 0]
     names = s_names + [f"random{i}" for i in range(n)]

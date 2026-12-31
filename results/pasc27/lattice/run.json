@@ -2,17 +2,17 @@
  "orbits": 271632,
  "subsets": 2097152,
  "stabilizer_order": 8,
- "solver": "ipm",
- "workers": 8,
+ "solver": "native",
+ "workers": 10,
  "tol": 1e-10,
- "wall_s_this_run": 174.29648316699968,
- "worker_s_total": 1372.4937355600487,
- "sdp_per_worker_s": 199.69781493258293,
- "re_solved": 2452,
+ "wall_s_this_run": 36.31974450100097,
+ "worker_s_total": 357.02512385305454,
+ "sdp_per_worker_s": 761.445012793808,
+ "re_solved": 223,
  "crossed_intervals": 0,
  "width": {
-  "median": 1.0373687187037461e-09,
-  "p99": 6.10695066061151e-08,
-  "max": 8.134785823177282e-06
+  "median": 1.9077872615014257e-10,
+  "p99": 2.5063827399640653e-08,
+  "max": 2.481222363126534e-07
  }
 }

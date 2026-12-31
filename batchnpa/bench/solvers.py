@@ -5,7 +5,8 @@
 Templates: 3322 at levels 1, 1+AB, 2, 1+AB+AAB+ABB, 3 (n = 7, 16, 28, 52, 88) and optionally
 others. Solvers:
 
-  ipm        our batched interior-point method (solvers.ipm), one process per core
+  native     our interior-point method, native kernel with --cores threads (solvers.ipm_native)
+  ipm        the same method in NumPy (solvers.ipm), one process per core
   ipm-jax    the same method in JAX on the default device (use this on a GPU)
   admm       our batched ADMM (FP32, tol 1e-5, compaction, --cores JAX devices), as in sweep
   clarabel   Clarabel called directly on the small moment-form SDP, one process per core
@@ -27,7 +28,9 @@ from pathlib import Path
 
 import numpy as np
 
-CASES = {"1": 1024, "1+AB": 1024, "2": 512, "1+AB+AAB+ABB": 48, "3": 16}
+CASES = {"1": 4096, "1+AB": 4096, "2": 1024, "1+AB+AAB+ABB": 64, "3": 16}
+# the native kernel gets this many times more instances, so that its runs last long enough to time
+NATIVE_FACTOR = 4
 _B: dict = {}
 
 
@@ -190,11 +193,29 @@ def ipm_jax(level, cg, tol):
     return up, time.perf_counter() - t0
 
 
+def native(level, cg, args):
+    """(bounds, wall seconds, repeats of the batch): solve and certify, median of 3."""
+    from ..builder import objective_matrices
+    from ..certify import certify_batch
+    from ..solvers.ipm_native import NativeIPM
+    ms = _structure(level)
+    C, off = objective_matrices(ms, np.tile(cg, (NATIVE_FACTOR, 1)))
+    s = NativeIPM(ms, args.tol, threads=args.cores)
+    s.solve(C[:2], off[:2])
+    walls = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        r = s.solve(C, off)
+        up = certify_batch(ms, C, off, r.Y, workers=args.cores, chunk=64)["bound"]
+        walls.append(time.perf_counter() - t0)
+    return up[: len(cg)], float(np.median(walls)) / NATIVE_FACTOR
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--levels", default="1,1+AB,2,1+AB+AAB+ABB,3")
-    p.add_argument("--solvers", default="ipm,admm,clarabel,clarabel-cvxpy,mosek")
-    p.add_argument("--cores", type=int, default=8)
+    p.add_argument("--solvers", default="native,ipm,admm,clarabel,clarabel-cvxpy,mosek")
+    p.add_argument("--cores", type=int, default=os.cpu_count() or 1)
     p.add_argument("--scale", type=float, default=1.0, help="multiply the batch sizes")
     p.add_argument("--tol", type=float, default=1e-8, help="interior-point tolerance")
     p.add_argument("--admm-tol", type=float, default=1e-5)
@@ -232,6 +253,8 @@ def main(argv=None):
             if kind == "admm":
                 up, wall, conv = admm(level, cg, args)
                 extra["converged"] = conv
+            elif kind == "native":
+                up, wall = native(level, cg, args)
             elif kind == "ipm-jax":
                 up, wall = ipm_jax(level, cg, args.tol)
             else:

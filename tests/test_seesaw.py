@@ -45,3 +45,23 @@ def test_points_against_50_digits(dim):
             ex = ([tr(Psi.H * X * Psi) for X in As] + [tr(Psi.H * Psi * Y.T) for Y in Bs]
                   + [tr(Psi.H * X * Psi * Y.T) for X in As for Y in Bs])
             assert max(abs(mp.re(q) / n2 - mp.mpf(float(z))) for q, z in zip(ex, y[n])) <= float(e[n])
+
+
+def test_native_kernel():
+    from batchnpa import native
+    from batchnpa.screen.seesaw import seesaw_native
+    if not native.available():
+        pytest.skip("no C compiler")
+    d0, d, _ = cg_to_corr(I3322_SCENARIO, i3322()[None])
+    for dim in (2, 3, 4):
+        assert abs(seesaw_native(I3322_SCENARIO, d, dim, 64, 400)[3][0] + d0[0] - 0.25) < 1e-6
+    _, d, _ = cg_to_corr(I3322_SCENARIO, random_batch(I3322_SCENARIO, 40, seed_base=9))
+    ref = seesaw(I3322_SCENARIO, d, restarts=16, iters=200)[3]
+    P, A, B, v = seesaw_native(I3322_SCENARIO, d, 2, 16, 200, threads=3)
+    assert np.abs(v - ref).max() < 1e-6                        # same optimum from other starts
+    y, e = strategy_points(P, A, B)
+    assert (e < 1e-10).all() and np.abs((y * d).sum(1) - v).max() < 1e-10
+    P1 = seesaw_native(I3322_SCENARIO, d, 2, 16, 200, threads=1)[0]
+    assert np.array_equal(P, P1)
+    v2 = seesaw_native(I3322_SCENARIO, d, 2, 16, 200, enough=ref - 1e-3)[3]
+    assert (v2 >= ref - 1e-3 - 1e-12).all()

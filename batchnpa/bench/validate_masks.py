@@ -73,8 +73,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", type=Path, default=Path("results/pasc27/validation"))
     p.add_argument("--workers", type=int, default=8)
-    p.add_argument("--solver", default="ipm", choices=["admm", "ipm", "ipm-jax"],
-                   help="admm: one masked batch over --workers CPU devices; ipm: packed blocks on "
+    p.add_argument("--solver", default="native", choices=["admm", "native", "ipm", "ipm-jax"],
+                   help="admm: one masked batch over --workers CPU devices; native: C kernel, all cores; ipm: NumPy on "
                         "one thread; ipm-jax: one masked batch of the full template, one device")
     p.add_argument("--tol", type=float, default=1e-8)
     p.add_argument("--max-iter", type=int, default=20000)
@@ -110,7 +110,8 @@ def main(argv=None):
         from ..certify import certify_batch
         from ..solvers.ipm import BatchedIPM
         from ..solvers.ipm_jax import BatchedIPMJax
-        solver = (BatchedIPM if args.solver == "ipm" else BatchedIPMJax)(ms, args.tol)
+        from ..solvers.ipm_native import NativeIPM
+        solver = {"ipm": BatchedIPM, "ipm-jax": BatchedIPMJax, "native": NativeIPM}[args.solver](ms, args.tol)
         if args.solver == "ipm-jax":
             solver.solve(C, off, masks)                             # compile
         t0 = time.perf_counter()

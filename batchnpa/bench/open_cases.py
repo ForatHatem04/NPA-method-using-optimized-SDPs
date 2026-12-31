@@ -16,43 +16,22 @@ from pathlib import Path
 
 import numpy as np
 
-_O: dict = {}
-
-
-def _upper(job):
-    from ..builder import I3322_SCENARIO, build_moment_structure, objective_matrices
-    from ..certify import certify_batch
-    from ..solvers.ipm import BatchedIPM
-    level, cg = job
-    if level not in _O:
-        ms = build_moment_structure(I3322_SCENARIO, level)
-        _O[level] = ms, BatchedIPM(ms, 1e-8)
-    ms, s = _O[level]
-    C, off = objective_matrices(ms, cg[None])
-    return float(certify_batch(ms, C, off, s.solve(C, off).Y, workers=1)["bound"][0])
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("files", type=Path, nargs="+")
-    p.add_argument("--workers", type=int, default=6)
-    p.add_argument("--restarts", type=int, default=64)
-    p.add_argument("--iters", type=int, default=400)
+    p.add_argument("--restarts", type=int, default=400)
+    p.add_argument("--iters", type=int, default=1000)
     p.add_argument("--delta", type=float, default=1e-4)
     p.add_argument("--out", type=Path, default=Path("results/pasc27/atlas/open_cases.json"))
     args = p.parse_args(argv)
-    import multiprocessing as mp
-    import os
-    from concurrent.futures import ProcessPoolExecutor
-    from ..solvers.reference import THREAD_ENV
-    os.environ.update({k: "1" for k in THREAD_ENV})
-    import jax
-    jax.config.update("jax_enable_x64", True)
-    from ..builder import I3322_SCENARIO as sc, deterministic_points
+    from ..builder import (I3322_SCENARIO as sc, build_moment_structure, deterministic_points,
+                           objective_matrices)
+    from ..certify import certify_batch
+    from ..solvers.ipm_native import make_ipm
     from ..certify.verified import gamma
     from ..screen.geometry import cg_to_corr
     from ..screen.library import safe_sum_down
-    from ..screen.seesaw import seesaw, strategy_points
+    from ..screen.seesaw import seesaw_native, strategy_points
     rows, seen = [], False
     for f in args.files:
         for r in json.loads(f.read_text())["open_ranked"]:
@@ -67,13 +46,15 @@ def main(argv=None):
     d0, d, err = cg_to_corr(sc, cg)
     low = {}
     for dim in (2, 3, 4):
-        Psi, A, B, _ = seesaw(sc, d, dim, args.restarts, args.iters, seed=99 + dim, chunk=max(1, min(8, len(d))))
+        Psi, A, B, _ = seesaw_native(sc, d, dim, args.restarts, args.iters, seed=99 + dim)
         y, e = strategy_points(Psi, A, B)
         m = np.abs(d).sum(1) * e + 4 * gamma(17) * (np.abs(d) * np.abs(y)).sum(1)
         low[dim] = safe_sum_down(d0, (d * y).sum(1), -m, -err)
-    with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn")) as ex:
-        u52 = np.array(list(ex.map(_upper, [("1+AB+AAB+ABB", c) for c in cg])))
-        u88 = np.array(list(ex.map(_upper, [("3", c) for c in cg])))
+    def upper(level):
+        ms = build_moment_structure(sc, level)
+        C, off = objective_matrices(ms, cg)
+        return certify_batch(ms, C, off, make_ipm(ms, 1e-9).solve(C, off).Y)["bound"]
+    u52, u88 = upper("1+AB+AAB+ABB"), upper("3")
     for k, r in enumerate(rows):
         lo = max(low[q][k] for q in low)
         up = min(r["level2"], u52[k], u88[k])

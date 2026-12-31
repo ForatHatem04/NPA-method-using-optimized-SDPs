@@ -4,7 +4,7 @@ The relaxation on S is solved in moment form: the variables are the free moments
 in S x S and the PSD cone has size |S|, so nothing of the template is carried along. Two
 independent solvers propose a primal-dual pair:
 
-  IPMSubsets     our batched interior-point method (solvers.ipm);
+  IPMSubsets     our batched interior-point method (solvers.ipm_native, or solvers.ipm);
   SubsetSolver   Clarabel, called directly (no modelling layer), one instance at a time.
 
 Either way certify_batch(mask=S) turns the dual into a proven upper bound and certify_lower
@@ -17,7 +17,7 @@ import numpy as np
 
 from ..builder.moment import MomentStructure
 from ..builder.objectives import cg_group_map, objective_matrices
-from ..certify import certify_batch, certify_lower
+from ..certify import certify_batch, certify_interval, certify_lower
 
 
 def _certified(s, y, Y, masks, it, st) -> dict:
@@ -77,11 +77,11 @@ class SubsetSolver:
 
 
 class IPMSubsets:
-    """The batched interior-point method on packed row sets."""
+    """Our batched interior-point method: the native multi-threaded kernel, or NumPy."""
 
-    def __init__(self, ms: MomentStructure, cg: np.ndarray, tol: float = 1e-10):
-        from ..solvers.ipm import BatchedIPM
-        self.ms, self.ipm = ms, BatchedIPM(ms, tol)
+    def __init__(self, ms: MomentStructure, cg: np.ndarray, tol: float = 1e-10, threads: int | None = 1):
+        from ..solvers.ipm_native import make_ipm
+        self.ms, self.ipm, self.threads = ms, make_ipm(ms, tol, threads=threads), threads
         self.C, self.offset = objective_matrices(ms, cg)
         self.w = (np.atleast_2d(np.asarray(cg, float)) @ cg_group_map(ms))[0]   # exact
         self.G0, self.mu = self.ipm.G0, self.ipm.mu0
@@ -89,7 +89,12 @@ class IPMSubsets:
     def solve(self, masks: np.ndarray) -> dict:
         """Certified intervals for a batch of (B, n) row masks."""
         masks = np.asarray(masks, dtype=bool)
-        r = self.ipm.solve(np.broadcast_to(self.C, (len(masks),) + self.C.shape[1:]),
-                           np.repeat(self.offset, len(masks)), masks)
-        return _certified(self, r.y, r.Y, masks, r.iters.astype(np.int16),
-                          np.where(r.converged, "Solved", "BestIterate"))
+        B = len(masks)
+        if hasattr(self.ipm, "solve_groups"):
+            r = self.ipm.solve_groups(np.broadcast_to(self.w, (B, self.ms.G)), np.repeat(self.offset, B), masks)
+        else:
+            r = self.ipm.solve(np.broadcast_to(self.C, (B,) + self.C.shape[1:]), np.repeat(self.offset, B), masks)
+        lower, upper = certify_interval(self.ms, self.C, self.w, self.offset, r.y, r.Y, self.G0, self.mu, masks,
+                                        self.threads)
+        return {"upper": upper, "lower": lower, "iters": r.iters.astype(np.int16),
+                "status": np.where(r.converged, "Solved", "BestIterate"), "y": r.y, "Y": r.Y}

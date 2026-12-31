@@ -104,6 +104,33 @@ def seesaw(sc, d_vec: np.ndarray, dim: int = 2, restarts: int = 16, iters: int =
     return tuple(np.concatenate([o[i] for o in out]) for i in range(4))
 
 
+def seesaw_native(sc, d_vec: np.ndarray, dim: int = 2, restarts: int = 16, iters: int = 60, seed: int = 0,
+                  enough: np.ndarray | None = None, threads: int | None = None):
+    """The same search in native code with threads (native/seesaw.c); returns the tuple of
+    ``seesaw``. enough: optional (N,); an instance stops once its value reaches it. Start
+    states depend on (seed, instance index, restart) only. Falls back to ``seesaw`` if the
+    kernel is not available."""
+    import ctypes
+    import os
+    from ..native import library
+    lib = library()
+    d_vec = np.ascontiguousarray(np.atleast_2d(d_vec), dtype=np.float64)
+    if lib is None:
+        return seesaw(sc, d_vec, dim, restarts, iters, seed)
+    N, ma, mb = len(d_vec), sc.inputs_a, sc.inputs_b
+    nrm = np.maximum(np.abs(d_vec).sum(1), 1e-300)
+    cf = np.ascontiguousarray(d_vec / nrm[:, None])
+    stop = np.full(N, np.inf) if enough is None else np.ascontiguousarray(np.asarray(enough, float) / nrm)
+    Psi = np.zeros((N, dim, dim), np.complex128)
+    A, B = np.zeros((N, ma, dim, dim), np.complex128), np.zeros((N, mb, dim, dim), np.complex128)
+    val, used = np.zeros(N), np.zeros(N, np.int32)
+    P = lambda a, t=ctypes.c_double: a.ctypes.data_as(ctypes.POINTER(t))
+    if N and lib.npa_seesaw(N, ma, mb, dim, restarts, iters, ctypes.c_uint64(seed * 1000003 + 17), P(cf), P(stop),
+                            threads or os.cpu_count() or 1, P(Psi), P(A), P(B), P(val), P(used, ctypes.c_int32)):
+        raise ValueError("see-saw: local dimension 1 to 4 and at most 16 inputs per party")
+    return Psi, A, B, val * nrm
+
+
 def _norm_excess(A: np.ndarray) -> np.ndarray:
     """Proven eta >= 0 with ||A||_2 <= 1 + eta for exactly Hermitian A (..., d, d)."""
     sh = A.shape[:-2]
