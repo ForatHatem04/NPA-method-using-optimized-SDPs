@@ -32,35 +32,23 @@
 \maketitle
 
 \begin{abstract}
-We solve many NPA semidefinite relaxations at once: one per Bell inequality, all
-sharing the same moment-matrix structure. A batched ADMM solver advances the
-whole batch in one compiled kernel, and every instance receives a
-\emph{certified} upper bound on its quantum value, computed in FP64 from the
-approximate dual by a weak-duality argument. Because the certificate is valid
-for any dual matrix, the solver may run in reduced precision and may replace
-the eigendecomposition in the PSD projection with a factorization-free
-composite polynomial~\cite{kang2025} that uses only matrix multiplications.
-This report collects the results obtained so far: correctness against known
-values and MOSEK; a fix for a stall in the adaptive penalty rule; the accuracy
-of the polynomial projection inside ADMM, down to FP16; multi-core scaling;
-NVIDIA T4, L4 and A100 measurements, where compaction of finished instances
-raises throughput $1.5$--$4.3\times$ ($3.7$--$11.8\times$ end to end with the
-polynomial filter) and a fused on-chip implementation of the polynomial filter
-adds a further $1.3$--$1.7\times$ on Ampere; a same-hardware
-baseline against MOSEK; a count of how often \emph{raw} solver outputs fall below
-the true optimum, which the certificate removes; and a census of random Bell
-inequalities showing how marginal terms break the exactness of NPA level~1;
-certificate reuse, in which certified bounds become valid walls for new instances and
-a small transfer LP, solved by a dense dual simplex $8$--$11\times$ faster than
-HiGHS, settles half of the held-out instances without an SDP.
+We compute proven bounds on the quantum value of many Bell inequalities at once. All inequalities of a Bell scenario share one
+feasible set of the NPA hierarchy; only the objective changes. A batched interior-point method uses this: the analytic center of that
+set gives every instance a strictly feasible primal--dual start, the third-order expansion of the central path from there skips the first
+iterations, and the Schur matrix is formed from repeated moments, half of it with the Nesterov--Todd direction. Every result is certified afterwards in FP64
+with all rounding errors included, so the solver and its FP32 iterations need not be trusted. On an Apple M4 laptop it certifies
+7.6, 4.7, 2.9, 3.1 and 2.5 times more bounds per second than MOSEK's dual form at matrix orders 7, 16, 28, 52 and 88, on ten threads each and
+timed from the coefficients to the certified bounds.
 
-New in this version: the certificate is proven end to end, including every rounding
-error; a batched interior-point method that starts from a known strictly feasible
-moment matrix returns a \emph{two-sided} proven interval for every instance; row
-masks put relaxations of different size into one batch; the value of all $2^{21}$
-moment subsets between levels 1 and 2 of $I_{3322}$ is certified in 35\,s on
-a laptop; and the quantum value of one million random $(3,3,2,2)$ inequalities is
-certified to $10^{-4}$ of their range in about a minute.
+With explicit strategies as lower bounds, the quantum values of $3\times10^6$ random $(3,3,2,2)$ inequalities are certified to $10^{-4}$ of
+their range in 25.7, 6.4 and 1.8\,s, and none stays open. For 23.4\,\%, 77.4\,\% and 93.3\,\% of them
+no semidefinite program is needed: whenever no no-signalling box beats the local bound, the dual is a closed-form
+combination of 33 projectors. An earlier run had left 88 instances open; strategies of local dimension 8 to 36 grown from the known $I_{3322}$
+family settle all of them, with integer certificates that a short independent program checks. For $I_{3322}$ itself we certify the value of all $2^{21}$ moment
+subsets between levels 1 and 2, and prove from 24 programs that a subset reaches level~2 (to $10^{-7}$) if and only if it contains one set of 16 words.
+
+The report also keeps the earlier results on a batched ADMM in reduced precision: factorization-free projections, compaction, measurements on NVIDIA T4, L4 and
+A100, the failure rate of raw solver outputs, and certificate reuse. For problems of this size the interior-point method has replaced it.
 \end{abstract}
 
 \tableofcontents
@@ -73,21 +61,17 @@ Bell inequality by a sequence of SDPs. Many tasks need such bounds for
 \emph{many} inequalities: surveys of random or structured Bell expressions,
 parameter sweeps, and dataset generation. In these tasks every SDP has the
 same structure and only the objective changes. Interior-point solvers such as
-MOSEK~\cite{mosek} handle them one at a time, and existing GPU SDP solvers
-target a single large problem. We pursue three contributions:
+MOSEK~\cite{mosek} handle them one at a time. We pursue four contributions:
 
 \begin{enumerate}
-\item \textbf{Batching across Bell inequalities.} Many independent NPA
-  problems with shared structure are solved together. Existing GPU solvers
-  batch cones \emph{inside} one problem, and the quantum-information GPU work
-  of Boghiu and Simonov~\cite{boghiu} solves problems one at a time.
-\item \textbf{Precision as a free knob, because of certification.} Iterate in
-  FP32 or lower and certify every bound in FP64. A low-precision solve cannot
+\item \textbf{A solver for a fixed feasible set.} One start that is strictly feasible for every objective, its third-order
+  expansion along the central path, and a Schur matrix built from repeated moments (Section~\ref{sec:ipm}).
+\item \textbf{Proof instead of trust.} Iterate in FP32 or lower and certify every bound in FP64. A low-precision solve cannot
   produce a wrong bound, only a looser one, and the looseness is measured.
-\item \textbf{Batched, factorization-free PSD projection.} Composite polynomial
-  filtering~\cite{kang2025} replaces the eigendecomposition with matrix
-  multiplications, which suit tensor cores. We apply it batched, inside NPA,
-  followed by certification.
+\item \textbf{Quantum values, not only upper bounds.} Closed-form duals where no program is needed
+  (Section~\ref{sec:closed}), explicit strategies of growing dimension (Section~\ref{sec:chain}), and a census in which every instance ends with a
+  two-sided proof (Section~\ref{sec:atlas}).
+\item \textbf{A batched ADMM for GPUs} with factorization-free PSD projection~\cite{kang2025}, the earlier part of this work.
 \end{enumerate}
 The second contribution is measured, not assumed: on 256 instances per case, raw
 SCS values fall below the true optimum on $17$--$23\,\%$ of instances and raw FP32
@@ -102,7 +86,12 @@ of SDPs whose optima converge to the quantum value, and the levels we use
 ($1$, $1{+}AB$, $2$, and the larger level-$2$ extension) are the standard ones.
 On the solver side, interior-point codes are the default for a single instance:
 MOSEK~\cite{mosek}, which is the reference in this report, and
-Clarabel~\cite{clarabel}. ADMM is the usual alternative when the problem is
+Clarabel~\cite{clarabel}. Solving many semidefinite programs with one sparsity pattern as a batch is not new either:
+Moreau~\cite{moreau} documents it for CPUs and CUDA devices, with new objectives and right-hand sides per
+instance. Forming the Schur matrix from sparse data goes back to Fujisawa, Kojima and Nakata~\cite{fujisawa1997}, and
+the central path and its analytic center are textbook material~\cite{vandenberghe1996}. What we add is specific to moment
+relaxations with a \emph{fixed} feasible set: one start that is strictly feasible for every objective, its
+expansion along the central path, and a count and an ordering for the Schur matrix of disjoint moment groups. ADMM is the usual alternative when the problem is
 large or the accuracy requirement is modest~\cite{boyd2011,wen2010}, and
 Boghiu and Simonov~\cite{boghiu} run causal-game SDPs on the GPU one problem at
 a time. The polynomial filter we use for the PSD projection is
@@ -119,11 +108,18 @@ between levels was posed as a combinatorial problem by Flora et
 al.~\cite{flora2026}, whose $I_{3322}$ benchmark we certify in
 \S\ref{sec:lattice}.
 
+The strategies of \S\ref{sec:chain} start from the family that P\'al and V\'ertesi~\cite{palvertesi2010} found for
+$I_{3322}$. Recent preprints prove that no finite dimension attains the quantum value of
+$I_{3322}$~\cite{pauwels2026,douglas2026} and enclose that value to 55 digits~\cite{krohn2026}. We do not improve on them:
+our intervals are $10^{-4}$ of the range wide, but they are for arbitrary objectives. Facets of the scenario with four
+settings are listed in~\cite{cruzeiro2018}, and \cite{staufenbiel2026} samples facets of larger scenarios; both concern the
+local polytope, not certified quantum values. The no-signalling argument of \S\ref{sec:closed} uses the binary
+polytope characterized by Jones and Masanes~\cite{jones2005}.
+
 What distinguishes this work is the combination: many \emph{independent} NPA
 problems, sharing one moment-matrix structure, solved as one batch with
-compaction and tail rescue, with a per-instance FP64 certificate. We have not
-completed a systematic search for prior batched NPA solvers, so we do not claim
-that the combination is new (Section~\ref{sec:limitations}).
+compaction and tail rescue, with a per-instance FP64 certificate. A targeted search found no earlier batched NPA solver
+and no earlier two-sided certified census of this size, but the search was not systematic and we claim no priority.
 
 %======================================================================
 \section{Problem formulation}
@@ -266,6 +262,14 @@ backward-error allowance $10\,n\varepsilon\|Y\|_F$ and the $n^2\varepsilon$ sums
 $0.5$--$4.5\,\mu$s per instance. Tests compare $\lambda_{\max}$ with 50-digit arithmetic and the
 whole formula with exact rational arithmetic.
 
+\subsection{Decisions}\label{sec:decide}
+Two questions are asked about a quantum value known to lie in $[\ell,u]$: is it known to $\delta R$, with $R$ the range over
+deterministic points, and does it exceed the local bound $L$ by more than $\delta R$? An interval can answer one and not the
+other. $L$ and $R$ are computed numbers, so both are enclosed, and each ``yes'' uses the unfavourable end of the enclosure:
+settled means $\mathrm{up}(u-\ell)\le\underline{\delta R}$, an advantage means $\ell>\mathrm{up}(\overline L+\overline{\delta R})$, and its
+exclusion $u\le\mathrm{down}(\underline L+\underline{\delta R})$. The certificate also refuses row sets without the identity or with a word
+that has lost its parent, because the moment bounds do not hold there.
+
 \subsection{Proven lower bounds}\label{sec:lower}
 One stored number per group makes $X$ affine-feasible exactly. If the same Cholesky test
 proves $X\succeq0$, its objective value is a lower bound on the relaxation; otherwise $X$ is
@@ -301,7 +305,27 @@ $X_c=LL^\top$,
 is strictly feasible for the primal \emph{and} the dual, because $\langle F_k,Z_0\rangle=-w_k$ exactly. We take
 $t=1.3\,\lambda_{\max}$. Every iterate then carries a valid upper bound with $r_k=0$, and an instance can stop
 as soon as a target is proven, for example the census threshold. With one repeated corrector the start saves about
-$15\,\%$ of the iterations.
+$15\,\%$ of the iterations. For binary outcomes and a row set that contains every reduced subword of its rows there is a closed
+form. Write $P=(1+S)/2$ with $S^2=1$; then a row $P_w$ is a combination of rows $S_v$ over the subwords of $w$, $P=TS$ with $T$ triangular.
+Rows $S_v$ have unit diagonal in every feasible matrix, so by Hadamard's inequality $\det X\le\det(T)^2$, with equality
+exactly when their Gram matrix is the identity, which is the trace of the free product of the groups $\mathbb Z_2$. Hence $X_c=TT^\top$. The set
+$1{+}AB{+}AAB{+}ABB$ is not closed under subwords and keeps Newton's method.
+
+\paragraph{A third-order start.} The central path leaves $X_c$ in a direction that depends on the objective, but its
+derivatives there need only the Hessian $H=(\langle F_k,PF_lP\rangle)_{kl}$, $P=X_c^{-1}$, which is the same for all
+instances. Put $z=1/t$, $\mathcal F(a)=\sum_ka_kF_k$, $\mathcal F^*$ its adjoint, $X=L(1+zA_1+z^2A_2+\cdots)L^\top$ and
+$Z=tL^{-\top}(1+zS_1+z^2S_2+\cdots)L^{-1}$. Then
+\[
+\begin{aligned}
+ a_1&=H^{-1}w, & S_1&=-A_1, & A_k&=L^{-1}\mathcal F(a_k)L^{-\top},\\
+ a_k&=H^{-1}\mathcal F^*(L^{-\top}R_kL^{-1}), & S_k&=R_k-A_k, & R_k&=-\!\!\sum_{0<j<k}\!S_jA_{k-j}\qquad(k\ge2).
+\end{aligned}
+\]
+Every $L^{-\top}S_kL^{-1}$ with $k\ge2$ is orthogonal to all $F_k$, so the truncated pair is \emph{exactly} feasible for the primal and the
+dual at every $z$; only positivity limits $z$, and two Cholesky factorizations test it. We truncate after $z^3$ and try
+$z=1.6/\|A_1\|_2$ first. The cost is three products with the stored $H^{-1}$ and a dozen products of order $n$: about a fifth of an
+iteration (measured at $n=16$ to $88$). Mean iterations fall from 9.5 to 8.3 at $n=16$, 10.3 to 8.6 at $n=28$ and 12.1 to 9.5 at $n=52$. Orders one and two
+save less, and orders four and six save less again.
 
 \paragraph{Native kernel.} Each thread solves its own instance. The Schur matrix is formed from the sparsity of
 the $F_k$, $M_{kl}=\sum_{(i,j)\in k}(X^{-1}F_lZ)_{ij}$ with one rank-one update per entry of group $l$: $n^4$
@@ -312,13 +336,70 @@ trailing block that starts at the first row of group $l$, and only that block of
 unit that the cores of a cluster share: with all cores busy, each solve of the NumPy version takes $2$ to $4$ times longer. The
 kernel is compiled on first use; its output is certified like that of any solver.
 
-\paragraph{Mixed precision.} The native kernel iterates in FP32 until the relative gap is below $10^{-2}$ and
-continues in FP64 from that state. A target proven in FP32 with a margin for its rounding needs no FP64 iteration at all.
+\paragraph{Half of the Schur matrix.} $X^{-1}F_lZ$ is not symmetric, so the HKM direction needs all of each product. The
+Nesterov--Todd direction~\cite{todd1998} does not have this problem: with $X=LL^\top$, $Z=KK^\top$, $(K^\top L)(K^\top L)^\top=UD^2U^\top$ and
+$R=D^{-1/2}U^\top K^\top$, the matrix $W=R^\top R$ satisfies $WXW=Z$, and
+$M_{kl}=\langle F_k,WF_lW\rangle$ with $WF_lW$ symmetric. Forming and reading only its upper triangle halves the two costs that
+dominate at $n=88$; the price is one eigendecomposition of order $n$ per iteration. In the scaled variables
+$A=R\,dX\,R^\top$, $B=R^{-\top}dZ\,R^{-1}$ the direction is $A+B=E-D$, $E=\sigma\mu D^{-1}-J$, $J_{ij}=(A'B'+B'A')_{ij}/(d_i+d_j)$ from the previous
+direction, and both step lengths of the predictor are the two ends of one spectrum. The direction also takes one to two
+iterations less. It pays from $n=28$ in FP32 and from $n=52$ in FP64.
+
+\paragraph{Mixed precision.} The native kernel iterates in FP32 until the relative gap is below $10^{-2}$ ($n\le30$),
+\sci{3}{-2} ($n\le60$) or $10^{-1}$, and continues in FP64 from that state. The limit is the smallest eigenvalue of $Z$, which shrinks with the gap until it meets
+the FP32 rounding of $Z$; later switches repeat iterations. A target proven in FP32 with a margin for its rounding needs no FP64
+iteration at all. With all cores busy FP32 gains more than on one core: ten threads share the matrix units that LAPACK uses,
+and those factor order-867 matrices 3.5 times as often in FP32 (10\,750 against 3\,030 per second).
+
+\paragraph{Step lengths} need three digits. The smallest eigenvalue is bracketed after tridiagonalization by Sturm counts at eight points
+at once, and the lower end of the bracket is used, so a step is never too long.
 
 \paragraph{GPU version.} The JAX version runs the whole batch in one compiled loop. Groups are padded within at most four
 classes of similar size, which cuts the padding of the Schur products from $2$--$4\times$ to $1.0$--$1.1\times$ for $n\le52$.
 Step lengths need few digits, so their eigenvalue is always computed in FP32. When a quarter of the batch is unfinished it is
 regrouped into a smaller batch, and the rare instances that fail after the FP32 phase are solved on the host.
+
+\subsection{Bounds in closed form}\label{sec:closed}
+Many random inequalities have no quantum advantage, and for most of those the reason is stronger: not even a no-signalling box beats the
+local bound. Then the dual can be written down. Let $c$ be an objective of the scenario 3322 in Collins--Gisin form with coefficients
+$(c_0,u,v,C)$ and best deterministic point $(x,y)\in\{0,1\}^6$ of value $L$. Put $s_i=1-2x_i$, $t_j=1-2y_j$, and let $D_i=x_i+s_iP_i$ and
+$E_j=y_j+t_jQ_j$ be the projectors on ``the answer differs from the best point''. As operators,
+\[
+ L-c=\sum_i a_iD_i+\sum_jb_jE_j-\sum_{ij}h_{ij}D_iE_j,\quad a=-s\circ(u+Cy),\ b=-t\circ(v+C^\top x),\ h_{ij}=s_iC_{ij}t_j,
+\]
+and $a,b\ge0$ because one changed answer cannot improve the best point.
+\begin{proposition}\label{prop:closed}
+If $h_+=f+g$ with $f,g\ge0$, $\sum_jf_{ij}\le a_i$ and $\sum_ig_{ij}\le b_j$, then
+\[
+ L-c=\sum_ia'_iD_i+\sum_jb'_jE_j+\sum_{ij}\bigl[(h_{ij})_-D_iE_j+f_{ij}D_i(1-E_j)+g_{ij}(1-D_i)E_j\bigr],\qquad
+ a'=a-f\mathbf 1,\ b'=b-g^\top\mathbf 1,
+\]
+a combination of 33 projectors with nonnegative weights, so the quantum value of $c$ is $L$. Such a split exists if and only if no
+no-signalling box has a value above $L$.
+\end{proposition}
+\begin{proof}
+Expanding the bracket gives $f D+gE-(f+g)DE+h_-DE$, hence the identity. $D_i$ and $E_j$ commute, so all 33 terms are projectors
+and have nonnegative expectation. In a no-signalling box they are probabilities, so a split excludes a box above $L$.
+Conversely, the split is a transport problem from rows with capacity $a_i$ to columns with demand
+$d_j=\max(0,\sum_ih_{+,ij}-b_j)$ over edges of capacity $h_{+,ij}$. If it is infeasible, a cut gives a set $J$ of columns with positive demand and
+$d(J)>\sum_i\min(a_i,h_+(i,J))$; with $I=\{i:a_i<h_+(i,J)\}$ this reads $h_+(I,J)>a(I)+b(J)$. The box with $\Pr[D_i]=\frac12$ on $I$, $\Pr[E_j]=\frac12$ on $J$, zero elsewhere, and $\Pr[D_iE_j]=\frac12$ where $i\in I$, $j\in J$, $h_{ij}>0$, zero elsewhere, has nonnegative
+probabilities and $L-c=\frac12\bigl(a(I)+b(J)-h_+(I,J)\bigr)<0$.
+\end{proof}
+Nine greedy steps, each as large as the cuts through the remaining columns allow, solve the transport problem. The proof in floating point needs no
+matrix: for \emph{any} weights $w_r\ge0$ let $q=c+\sum_rw_rT_r$, with $T_r$ the integer coefficients of projector $r$ in the 16
+monomials; since each monomial lies in $[0,1]$, $c\le q_0+\sum_{k\ge1}\max(q_k,0)$, evaluated with a rounding bound. This takes $0.014\,\mu$s per objective on ten threads,
+against about $20\,\mu$s for the SDP at $1{+}AB$. The general matrix certificate accepts the same instances (tested).
+
+\subsection{Strategies of larger dimension}\label{sec:chain}
+Random see-saw starts in dimension 3 and 4 leave instances open that behave like $I_{3322}$. We start instead from its known
+strategies~\cite{palvertesi2010}. For even $d$, Alice pairs the basis states $(0,1),(2,3),\dots$ and Bob $(1,2),(3,4),\dots$; with
+$A_\pm=(A_0\pm A_1)/2$, $A_+$ is $\operatorname{diag}(\cos\theta,-\cos\theta)$ and $A_-$ is $\sin\theta$ times the swap on each of her pairs, $A_2$ swaps Bob's pairs, and
+vice versa. On $\sum_ip_i|ii\rangle$ the value is a Rayleigh quotient of a tridiagonal matrix, and the $d-1$ angles are
+found by L-BFGS: $0.246642$, $0.248651$, $0.250710$ for $d=12$, $16$, $40$. For another objective we take the relabelled copy of this strategy whose
+inequality is best aligned with it, and improve it: $A$, $B$ and the best diagonal state in turn, each exactly. A diagonal state can be
+stuck, so each sweep also adds the best combination of the state and its residual under the Bell operator and
+returns to the Schmidt basis by an SVD; without this step most instances stay open. All matrices are real, and the result is proven like every other strategy. The rounding
+constant of that proof was derived for $d\le4$; it now covers every $d$.
 
 \subsection{Row masks}\label{sec:masks}
 Instance $i$ may use only a set $S_i$ of the template's rows. Its cone is
@@ -730,7 +811,7 @@ certificate above now returns $+\infty$ for such an instance and the
 \texttt{eigh} rescue restarts it, so the failure mode is contained.
 
 \begin{table}[t]\centering\small
-\caption{L4 (Ampere), ms per batch iteration, FP32, fixed 200 iterations.
+\caption{L4, ms per batch iteration, FP32, fixed 200 iterations.
 \texttt{screen16-fused} is the FP16 screening filter in the same fused kernel.
 The fused $n=52$, $B=1024$ configuration is absent because of the non-finite
 iterate described in the text. Source: run log, label
@@ -1000,15 +1081,43 @@ All runs in this section are on one laptop (Apple M4, 4 performance and 6 effici
 \texttt{results/pasc27/}.
 
 \subsection{Solvers on the same instances}\label{sec:solvers}
-Table~\ref{tab:regime} compares the solvers on the same random 3322 instances. Every dual goes
+\paragraph{Paired runs against MOSEK.} Table~\ref{tab:duel} is the main comparison. Each backend is a process of its own that gets the same distinct
+random inequalities (4096, 4096, 1024, 256 and 128 full-table objectives, seeds from $8\,000\,000$), repeated by one factor so that the fastest run lasts
+two seconds. The clock starts with the coefficients in memory and stops with the certified bounds in memory, so conversion, dispatch, solving and
+certificates are inside for everyone. After one untimed round the backends run in rotating order, three rounds each; the table gives medians. MOSEK solves the dual form with one persistent
+task and one thread per process; at $n=88$ a pilot on other seeds also tried two and ten threads per task, which were slower. Its duals go through
+the same native certificate.
+\begin{table}[t]\centering\small
+\caption{Certified bounds per second on an Apple M4, three paired rounds, tolerance $10^{-8}$. ``Previous'': the first version of our native kernel, run from its own checkout in the same rounds.
+Last columns: 99th percentile of the certified excess over the best proven lower bound, relative. Source: \texttt{round2/duel\_cpu\_m4.json}, \texttt{round2/duel\_1core.json}.}\label{tab:duel}
+\begin{tabular}{r rrr cc cc cc}\toprule
+& \multicolumn{3}{c}{bounds/s, 10 threads} & \multicolumn{2}{c}{ratio, 10 threads} & \multicolumn{2}{c}{ratio, 1 thread} & \multicolumn{2}{c}{excess, p99}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
+$n$ & ours & previous & MOSEK & previous & MOSEK & previous & MOSEK & ours & MOSEK\\\midrule
+7 & 161\,746 & 71\,681 & 21\,245 & 2.25 & 7.58 & 1.59 & 7.66 & \sci{8.8}{-9} & \sci{3.0}{-8}\\
+16 & 34\,129 & 23\,018 & 7\,252 & 1.48 & 4.70 & 1.39 & 6.10 & \sci{1.0}{-8} & \sci{2.0}{-8}\\
+28 & 5\,476 & 4\,077 & 1\,828 & 1.38 & 2.93 & 1.30 & 3.01 & \sci{7.1}{-9} & \sci{2.4}{-8}\\
+52 & 912 & 556 & 291 & 1.62 & 3.09 & 1.56 & 3.40 & \sci{1.8}{-9} & \sci{4.1}{-8}\\
+88 & 160 & 82.9 & 64.2 & 1.99 & 2.49 & 2.01 & 2.55 & \sci{2.8}{-9} & \sci{9.8}{-8}\\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{figure}[t]\centering
+\includegraphics[width=\textwidth]{round2}
+\caption{Left: Table~\ref{tab:duel}. Right: Table~\ref{tab:atlas}; ``open'' counts the values not known to $10^{-4}$ of the range.}\label{fig:round2}
+\end{figure}
+Every single round shows the same order. No bound of any solver is below a proven lower bound. Ten threads give 5.4 times the throughput of one
+at $n=16$ and 4.0 times at $n=88$ (6.9 and 4.1 for MOSEK): six of the ten cores are efficiency cores, and at large $n$ the factorizations of all threads share the matrix units of the chip.
+A system process kept one core busy during these runs; the pairing exposes all backends to it alike.
+
+\paragraph{Other solvers.} Table~\ref{tab:regime} is an earlier session with the previous kernel and puts more solvers on the same random 3322 instances. Every dual goes
 through the same certificate, which is included in the time. Clarabel is called through its own
 API on the small moment-form SDP, without a modelling layer, and MOSEK through its task API. Both build their model once
-per process and only change the objective between instances. The native interior-point kernel is the fastest at every
-size. Against MOSEK the factor falls from 3.8 at $n=7$ to 2.1 at $n=52$ and 1.2 at $n=88$; against Clarabel it grows from
-3.7 to 200. ADMM is 41 times slower than the native kernel at $n=16$ and 13 times at $n=88$, with bounds four to five
+per process and only change the objective between instances. Clarabel is
+3.7 to 200 times slower than that kernel. ADMM is 41 times slower at $n=16$ and 13 times at $n=88$, with bounds four to five
 orders of magnitude looser.
 \begin{table}[t]\centering\small
-\caption{Certified bounds per second (10 threads or processes) and median certified excess over the best
+\caption{Earlier session, previous version of the native kernel. Certified bounds per second (10 threads or processes) and median certified excess over the best
 proven lower bound, relative. Interior-point tolerance $10^{-8}$; ADMM in FP32 to $10^{-5}$, at
 most 5000 iterations, compaction. MOSEK in the dual form. Source: \texttt{regime/cpu\_m4.json}.}
 \label{tab:regime}
@@ -1034,13 +1143,13 @@ certified dual bounds are never below our proven lower bounds and exceed them by
 
 \paragraph{GPU.} On a Tesla T4 the JAX version certifies 13\,634, 3\,839, 701 and 47.5 bounds per second at $n=7$, $16$, $28$ and
 $52$ on the instances of Table~\ref{tab:regime}, 2.1, 2.7, 4.7 and 2.7 times the ADMM on the same GPU, whose bounds are four to five orders of
-magnitude looser. The native kernel on the laptop is 5.4, 6.3, 6.4 and 12 times faster than this GPU. The T4 runs FP64 at $1/32$
+magnitude looser. The current native kernel on the laptop (Table~\ref{tab:duel}, other instances of the same family) is 12, 8.9, 7.8 and 19 times faster than this GPU. The T4 runs FP64 at $1/32$
 of its FP32 rate, which is the worst case for an interior-point method: the FP32 start raises its solve throughput by $28\,\%$, $26\,\%$ and
 $17\,\%$ at $n=7$, $16$ and $28$ and lowers it at $n=52$, where it is switched off. Devices with fast FP64 have not been measured.
 Source: \texttt{regime/gpu\_tesla\_t4.json}, \texttt{precision/gpu\_tesla\_t4.json}.
 
-\paragraph{Precision.} Relative to FP64 only, FP32 iterations up to a gap of $10^{-2}$ change the solve throughput by $+2\,\%$, $+13\,\%$, $+7\,\%$, $+20\,\%$, $-9\,\%$ at $n=7$, $16$, $28$, $52$ and $88$. Staying in FP32 longer
-costs more iterations than it saves, so the kernel switches early and uses FP64 only for $n>60$. Every target proven in FP32 at this setting was
+\paragraph{Precision.} With the previous kernel, FP32 iterations up to a gap of $10^{-2}$ change the solve throughput, relative to FP64 only, by $+2\,\%$, $+13\,\%$, $+7\,\%$, $+20\,\%$, $-9\,\%$ at $n=7$, $16$, $28$, $52$ and $88$. Staying in FP32 longer
+costs more iterations than it saves, so that kernel switched early and used FP64 only for $n>60$. With the Nesterov--Todd direction and a switch at a gap of $10^{-1}$, FP32 pays at $n=88$ too (one thread: 27.4 to 23.3\,ms per solve). Every target proven in FP32 at this setting was
 confirmed by the FP64 certificate.
 
 \subsection{Masked batches against standalone solves}
@@ -1102,42 +1211,70 @@ Three facts follow (Table~\ref{tab:lattice}, Figure~\ref{fig:lattice}).
 Propagating intervals by monotonicity saves little: settling the lattice to $10^{-5}$ would
 still need 174\,846 of the 271\,632 orbit SDPs.
 
+\paragraph{The same statement from 24 programs.} The table answers a question that needs no table. Let $V$ be the candidate rows, $v(S)$ the value
+with the rows $S\subseteq V$ added to level~1, $\delta\ge0$, and call $S$ \emph{good} if $v(S)\le v(V)+\delta$.
+\begin{proposition}\label{prop:core}
+Let $K=\{i\in V:V\setminus\{i\}\text{ is not good}\}$. Every good set contains $K$. The good sets are exactly the supersets of one smallest set if and
+only if $K$ is good, and then that set is $K$.
+\end{proposition}
+\begin{proof}
+Restricting a feasible matrix to fewer rows keeps it feasible, so supersets of good sets are good. A set without some $i\in K$ lies in
+$V\setminus\{i\}$ and is not good. If $K$ is good, so are its supersets, and there are no others. If the good sets are the supersets of $M$, then
+$K\subseteq M$, and for $i\in M$ the set $V\setminus\{i\}$ is not good, so $M\subseteq K$.
+\end{proof}
+For $I_{3322}$ and $\delta=10^{-7}$, $K$ consists of 16 words: all $A_xB_y$ except $A_2B_2$, and $A_0A_1$, $A_1A_0$, $A_2A_0$, $A_2A_1$ with their
+counterparts for Bob. One dual matrix supported on level~1 and $K$ and 17 feasible matrices prove, in integer arithmetic,
+that a subset is within $\delta$ of level~2 if and only if it contains these 16 words, for every $\delta$ from \sci{1.1}{-9} to
+\sci{2.084}{-5}: 32 of the 2\,097\,152 subsets. This is a statement at a tolerance, not a proof that two optima are equal. Without a word $A_xB_y$ the value rises by
+at least \sci{5.0}{-3}, without $A_0A_1$ or $A_1A_0$ by \sci{2.79}{-4}, and without $A_2A_0$ or $A_2A_1$ by \sci{2.08}{-5}; the reversed words $A_0A_2$ and
+$A_1A_2$ are not needed. The checker (\texttt{proofs/verify\_core.py}) uses only the Python standard library, and the result agrees with the table on all orbits.
+
+Such a set is rare. Of 1\,314 random objectives ($\lambda=0.25$, $\delta=10^{-4}$ of the range) for which level~1 is not enough, 33 have a single smallest set, of
+at most 4 words; all others have several incomparable minimal sets (1 undecided at this accuracy). $I_{3322}$ itself loses the property at level~3: each of the 81 words between levels~1 and~3 can
+be removed alone at a cost below $10^{-6}$, although together they are needed, so no single smallest set exists there.
+
 \subsection{An atlas of the (3,3,2,2) scenario}\label{sec:atlas}
 For random inequalities we certify the \emph{quantum} value, not only an upper bound. The lower end
-is the local bound or an explicit qubit or qutrit strategy from a batched see-saw. A stored
+is the local bound or an explicit strategy: qubits and qutrits from a batched see-saw, then the strategies of \S\ref{sec:chain}. A stored
 strategy becomes a proven point of the quantum set: its observables are rescaled to norm at
-most one, proven by the Cholesky test, and the rounding of its correlators is bounded. The
-upper end is the certified $1{+}AB$, level-2 or, for the few instances still open, level-3 bound. An instance is
-settled when the interval is shorter than $\delta=10^{-4}$ of its range.
+most one, proven by the Cholesky test, and the rounding of its correlators is bounded. The upper end is the closed form of \S\ref{sec:closed} or
+the certified bound of the lowest level that suffices, up to $n=124$. An instance is
+settled when the interval is proven shorter than $\delta=10^{-4}$ of its range. Cheap steps come first: the closed form, $1{+}AB$, a few qubit starts,
+level~2, more qubit starts, $n=52$, and only then larger strategies, level~3 and level $3{+}AABB$ ($n=124$). Random starts are seeded by the instance, so results do not depend on
+batches or threads.
 \begin{table}[t]\centering\small
-\caption{One million random inequalities per family (without walls). ``Certified'': quantum value known to $10^{-4}$ of the range.
-For the first $100\,000$ of each family every label was checked against independent level-2 intervals: 0 contradictions, 0 wrong labels.
-Brackets: Clopper--Pearson $95\,\%$. Source: \texttt{atlas/*\_n1000000\_nowalls.json} and \texttt{*\_n100000\_nowalls.json}.}\label{tab:atlas}
-\begin{tabular}{lcccrc}\toprule
-Family & quantum advantage & certified & open & time & $1{+}AB$ exact\\\midrule
-Correlators, $\lambda=0.25$ & 14.617\,\% [14.548, 14.686] & 99.9917\,\% & 83 & 77\,s & 99.31\,\%\\
-Correlators, $\lambda=1$ & 0.993\,\% [0.974, 1.013] & 99.9997\,\% & 3 & 32\,s & 99.84\,\%\\
-Full table, Gaussian & 0.201\,\% [0.192, 0.210] & 99.9998\,\% & 2 & 29\,s & 99.97\,\%\\
+\caption{One million random inequalities per family. ``Closed form'': settled without any SDP. ``Undecided'': value known to $10^{-4}$ of the range, but the interval contains the advantage threshold. ``Before'': the previous
+kernel and schedule, run alternately in the same session. Times are medians of three runs (four for ``before'') without generating the objectives (11\,s).
+Brackets: Clopper--Pearson $95\,\%$. Source: \texttt{round2/atlas/}, \texttt{round2/atlas\_rounds.json}.}\label{tab:atlas}
+\begin{tabular}{lcrrrrrr}\toprule
+&&&& \multicolumn{2}{c}{open} & \multicolumn{2}{c}{time}\\\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Family & quantum advantage & closed form & undecided & now & before & now & before\\\midrule
+Correlators, $\lambda=0.25$ & 14.618\,\% [14.549, 14.687] & 23.4\,\% & 306 & 0 & 83 & 25.7\,s & 70.3\,s\\
+Correlators, $\lambda=1$ & 0.993\,\% [0.974, 1.013] & 77.4\,\% & 44 & 0 & 3 & 6.4\,s & 29.0\,s\\
+Full table, Gaussian & 0.200\,\% [0.192, 0.209] & 93.3\,\% & 11 & 0 & 2 & 1.8\,s & 25.8\,s\\
 \bottomrule
 \end{tabular}
 \end{table}
-$I_{3322}$ and its relabelled copies stay open, as they must: qubits reach $0.25$ and level~2 is
-$0.25094$. The CHSH liftings are settled at $2\sqrt2$. For $\lambda=1$ the violation fraction is 0.99\,\%; the
+All three million values are certified, in 33.9\,s together against 125.1\,s before. All $3\,000\,000$ intervals of the two versions intersect, and the three repeats settle every instance at the same stage. Being settled is not the same
+as deciding the advantage: for 306, 44 and 11 instances the interval, although short enough, contains the threshold. $I_{3322}$, the CHSH liftings and a positivity facet are run as controls of their own and are settled too,
+$I_{3322}$ by a strategy of dimension 36. At $\lambda=0.25$ the $1{+}AB$ programs of the 77\,\% without a closed form take 16.0 of the 25.7\,s. For $\lambda=1$ the violation fraction is 0.99\,\%; the
 $2.5\,\%$ of Table~\ref{tab:lambda} is reproduced on the same 512 instances, which turn out to be an
-unlikely sample (probability $10^{-3}$).
+unlikely sample (probability $10^{-3}$). For the first $100\,000$ of each family every label of the earlier run was checked against independent level-2 intervals: 0 contradictions, 0 wrong labels, and $1{+}AB$ could not be separated from level~2 for 99.31\,\%, 99.84\,\% and 99.97\,\%.
 
-\paragraph{Beyond level 2.} 2\,278 of the three million instances are open after level~2 and a
-search in local dimension up to 4. Level~3 leaves 88. Level~2 is therefore not tight there, and it can even suggest an advantage that does not exist: in
-43, 10 and 5 of $100\,000$ instances (per family) the level-2 value exceeds the local bound by more than $\delta$, while level~3 proves that no quantum value does.
-The 31 largest remaining gaps ($I_{3322}$ among them, up to \sci{1.4}{-3} of the range) were searched again with 400 restarts in dimensions 2, 3 and 4, and none of them
-closes. In 14 of them a strategy of dimension 3 or 4 beats the best qubit strategy found, by up to \sci{2.0}{-3} of the range; the qubit search is
-heuristic, so this suggests but does not prove that qubits are insufficient.
+\paragraph{The hardest instances.} The earlier version searched local dimensions up to 4 and level~3 and left 88 of the three million instances open. They are
+settled here on their own as well: in all 88 a strategy of dimension 8 to 36 (median 12) comes within $10^{-4}$ of the range of a certified upper bound, level~3 for 86 of them and level $3{+}AABB$ for two.
+Against the best of 200 random starts each in dimensions 2, 3 and 4 the gain is up to \sci{1.3}{-3} of the range, with a median of \sci{1.8}{-4}. That does not prove that small dimensions fail:
+random starts are a heuristic, and we make no claim about the least dimension. Strategies and dual matrices are stored as integers (\texttt{proofs/atlas\_tail.npz}), rounded so that the rounded
+objects are again exact strategies and exact bounds. \texttt{proofs/verify\_tail.py} checks them without floating point and without our package; the largest width is \sci{9.79}{-5} of the range. In the million-instance runs 355, 35 and
+9 instances end with a strategy of dimension above two.
+
+Level~2 can suggest an advantage that does not exist: in 43, 10 and 5 of $100\,000$ instances (per family) the level-2 value exceeds the local bound by more than $\delta$, while a higher level proves that no quantum value does.
 
 \paragraph{Certificate reuse.} With 36 no-signalling and 72 Tsirelson rows added to every transfer LP, the
 walls settle $64\,\%$, $90\,\%$ and $96\,\%$ of $16\,384$ instances without an SDP
 ($\lambda=0.25$, $\lambda=1$, full table), against a go/no-go line of $20\,\%$. The fixed rows alone settle $26\,\%$, $74\,\%$ and
 $91\,\%$ of the first chunk. The wall-clock time does not improve, however. On $16\,384$ instances the pipeline takes 16.4, 8.4 and 6.4\,s with walls and
-2.8, 1.0 and 0.9\,s without: at $n=16$ an SDP is now far cheaper than the transfer LP and its ranking.
+2.8, 1.0 and 0.9\,s without (previous kernel): at $n=16$ an SDP is now far cheaper than the transfer LP and its ranking.
 Reuse pays only where an SDP is more expensive than the LP.
 
 \paragraph{Against the ADMM census.} On the same 4096 instances ($\lambda=0.5$) and the same machine the staged ADMM census of
@@ -1171,7 +1308,9 @@ instance could move up in place, makes that stage $1.6\times$ slower than in its
   the proven bound differs by at most \sci{1.3}{-11} (relative).
 \item \textbf{New results are from one laptop} (Apple M4, 16\,GB). The JAX
   interior-point backend is timed on one GPU, a T4, whose FP64 rate is $1/32$ of its FP32 rate. The timings of
-  \S\ref{sec:lattice} and later were taken before the last kernel improvement; a repetition was 6--10\,\% faster, with no contradiction.
+  \S\ref{sec:lattice} were taken with an earlier kernel; a repetition with the current one took 30\,s and contradicts none of the 271\,632 intervals. The laptop ran on battery and one core was partly taken by the operating system. MOSEK at $n=88$ and all ratios should be
+  measured again on a server CPU.
+\item \textbf{The third-order start and the Nesterov--Todd direction are not in the JAX version yet,} so the T4 numbers do not include them.
 \item \textbf{Hardware assumptions of the proofs.} IEEE~754 arithmetic with rounding to nearest and
   BLAS without Strassen-type products.
 \item \textbf{Several tables are not in the run log} (exploratory scripts):
@@ -1179,9 +1318,9 @@ instance could move up in place, makes that stage $1.6\times$ slower than in its
   \texttt{bench.compare} timings. They will be re-run through the logged harness
   before publication.
 \item \textbf{Census scale.} The census covers 3322 fully and 2222/2233 only
-  through the screening stage; above level~2 only the open cases of the atlas were solved.
+  through the screening stage; above level~2 only the instances that need it were solved. The closed form and the chain strategies are written for 3322.
 \item \textbf{LP solver timings} (Table~\ref{tab:lp}) are not yet in the run log.
-\item \textbf{Novelty claims} rest on a literature review still in progress.
+\item \textbf{Novelty.} The literature search was targeted, not systematic. Batched solution of PSD problems with one sparsity pattern exists~\cite{moreau}.
 \end{itemize}
 
 %======================================================================
@@ -1200,9 +1339,8 @@ instance could move up in place, makes that stage $1.6\times$ slower than in its
   back to the unfused path with no warning at the call site. A second tile size
   (128) and a recorded \texttt{fused\_active} flag per run would close both gaps;
   the flag is already in the run log but not yet asserted.
-\item \textbf{Finish the census.} Level $1{+}AB{+}AAB{+}ABB$ ($n=52$ for 3322,
-  89 for CGLMP$_3$) and level 3, then a $\lambda$ sweep at scale with the FP64
-  polish stage, so hierarchy gaps above level~2 are measured, not extrapolated.
+\item \textbf{The next scenario.} Four settings per party at level~2 ($n=49$, 504 free moments) is close to the measured $n=52$ and has a complete list of facets~\cite{cruzeiro2018}; the closed form carries over
+  with a larger transport problem.
 \item \textbf{Interior point on GPUs.} Time \texttt{solvers.ipm\_jax} on an A100 or H100, whose FP64 rate is half
   the FP32 rate. The T4 is slower than a laptop CPU for this method (\S\ref{sec:solvers}).
 \item \textbf{Certified early stop on GPU.} The census already stops an instance
@@ -1248,10 +1386,17 @@ python -m batchnpa.bench.validate_masks --solver native --tol 1e-9
 python -m batchnpa.bench.validate_masks --solver admm --tol 1e-8 --max-iter 60000
 python -m batchnpa.bench.atlas --family mixed --lam 0.25 --n 1000000 --chunk 16384 --no-walls
 python -m batchnpa.bench.solvers --solvers native,ipm,admm,clarabel
+python -m batchnpa.bench.duel --baseline <older checkout>
+python -m batchnpa.lattice.deletion
+python -m batchnpa.lattice.deletion --level 3 --delta 1e-6
+python -m batchnpa.lattice.deletion --random 2000
 python -m batchnpa.bench.precision
 python -m batchnpa.bench.mosek_check --server http://solve.mosek.com:30080
 python -m batchnpa.bench.escalate --n 1024 --family mixed --lam 0.25 --max-iter 20000
-python -m batchnpa.bench.open_cases results/pasc27/atlas/mixed0.25_n1000000_nowalls.json
+python -m batchnpa.bench.open_cases results/pasc27/atlas/*_n1000000_nowalls.npz \
+       --proof proofs/atlas_tail.npz
+python proofs/verify_tail.py
+python proofs/verify_core.py
 python -m batchnpa.bench.figures
 modal run bench_remote/modal_app.py::main --gpu T4 --preset quick
 modal run bench_remote/modal_app.py::main --gpu L4 --preset quick

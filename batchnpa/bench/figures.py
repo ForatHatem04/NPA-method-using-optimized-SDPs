@@ -85,6 +85,38 @@ def regime(plt):
     _save(fig, "regime")
 
 
+def round2(plt):
+    """Paired throughput (bench.duel) and time per million certified quantum values (bench.atlas)."""
+    rows = json.loads((ROOT / "round2/duel_cpu_m4.json").read_text())["rows"]
+    rounds = json.loads((ROOT / "round2/atlas_rounds.json").read_text())
+    n = [{"1": 7, "1+AB": 16, "2": 28, "1+AB+AAB+ABB": 52, "3": 88}[r["level"]] for r in rows]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9), gridspec_kw={"wspace": 0.42})
+    for key, label, c, m in (("native", "BatchNPA", BLUE, "o"), ("baseline", "BatchNPA, first kernel", SEQ[1], "s"),
+                             ("mosek", "MOSEK (dual form)", INK3, "D")):
+        a.loglog(n, [r["bounds_per_s"][key] for r in rows], "-" + m, color=c, ms=6, mec="white", mew=1, label=label)
+    for x, r in zip(n, rows):
+        a.annotate(f"{np.median(r['native_over']['mosek']):.1f}x", (x, r["bounds_per_s"]["native"]), xytext=(3, 6),
+                   textcoords="offset points", fontsize=9)
+    a.set_xticks(n, [str(v) for v in n])
+    a.minorticks_off()
+    a.set(xlabel="moment-matrix size n", ylabel="certified bounds per second",
+          title="Throughput, and factor over MOSEK", ylim=(40, 4e5))
+    a.legend(loc="lower left", fontsize=9)
+    fam = [("mixed0.25", "correlators +\n0.25 marginals"), ("mixed1.0", "correlators +\nmarginals"), ("full", "full table")]
+    for i, (k, _) in enumerate(fam):
+        for key, dy, c, left in (("round1_schedule_and_kernel_s", -0.19, SEQ[1], "open_round1"), ("round2_s", 0.19, BLUE, "open_round2")):
+            t = float(np.median(rounds[k][key]))
+            b.barh(i + dy, t, 0.34, color=c, label={-0.19: "first version", 0.19: "now"}[dy] if i == 0 else None)
+            b.annotate(f"{t:.1f} s, {int(np.median(rounds[k][left]))} open", (t, i + dy), xytext=(4, 0), textcoords="offset points",
+                       va="center", fontsize=9)
+    b.set_yticks(range(3), [x for _, x in fam])
+    b.invert_yaxis()
+    b.grid(axis="y", visible=False)
+    b.set(xlabel="seconds", xlim=(0, 92), title="One million certified quantum values")
+    b.legend(loc="lower right", fontsize=9)
+    _save(fig, "round2")
+
+
 def validation(plt):
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6), sharey=True, gridspec_kw={"wspace": 0.08})
     for ax, key, title in ((axes[0], "native", "Interior point"), (axes[1], "admm", "ADMM")):
@@ -131,7 +163,7 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     _style(plt)
-    for f in (lattice, regime, validation, atlas):
+    for f in (lattice, regime, round2, validation, atlas):
         try:
             f(plt)
             print("ok", f.__name__)

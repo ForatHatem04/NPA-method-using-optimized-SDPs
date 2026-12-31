@@ -4,6 +4,33 @@ Branch `shacker-combined`: Forat's `FT-maths-edge-FHM` plus all five `AS2812` br
 (`maths-edge-audit`, `feature-audit`, `shacker-recheck`, `shacker-hierarchy`, `shacker-fix`), and the
 work below. Data: `results/pasc27/`. All runs: one Apple M4 laptop, 31 December 2026.
 
+**Round 2** (branch `shacker-round2`, data in `results/pasc27/round2/`) is the current state; the first tables below it are kept
+because the later text refers to them.
+
+| | first version | round 2 |
+|---|---|---|
+| 1,000,000 values, correlators + 0.25 marginals | 70.3 s, 83 open | 25.7 s, 0 open |
+| 1,000,000 values, correlators + marginals | 29.0 s, 3 open | 6.4 s, 0 open |
+| 1,000,000 values, full table | 25.8 s, 2 open | 1.8 s, 0 open |
+| certified bounds/s, n = 7, 16, 28, 52, 88 | 71,681 / 23,018 / 4,077 / 556 / 83 | 161,746 / 34,129 / 5,476 / 912 / 160 |
+| MOSEK, same rounds | | 21,245 / 7,252 / 1,828 / 291 / 64 |
+| ratio to MOSEK, 10 threads / 1 thread | | 7.6, 4.7, 2.9, 3.1, 2.5 / 7.7, 6.1, 3.0, 3.4, 2.5 |
+
+Medians of three (old atlas: four) alternating runs in one session. One clock for all: from coefficients in memory to certified bounds in memory
+(`bench/duel.py`). The first version ran from its own checkout. All 3,000,000 old and new intervals intersect.
+
+What changed:
+
+1. **No SDP where none is needed** (`screen/flow.py`). If no no-signalling box beats the local bound, the dual is a combination of 33 projectors, found by a
+   3 x 3 transport problem and proven by one linear identity: 23, 77 and 93 % of the three families, 0.014 us each.
+2. **Third-order start.** The central path near the shared analytic center needs one matrix, the same for all instances. Its cubic expansion is exactly
+   feasible and saves 1.1 (n = 16) to 2.6 (n = 52) iterations for a fifth of one.
+3. **Nesterov-Todd direction** at n >= 28: half the Schur matrix and one to two iterations less. FP32 now pays at n = 88 too.
+4. **Strategies of dimension 8 to 40** from the I3322 chain (`screen/chain.py`). They close what random starts in dimension 3 and 4 leave open. The 88 old cases have integer
+   certificates (`proofs/`), checked by a program that does not use this package.
+5. **The I3322 row theorem** (`lattice/deletion.py`): a subset reaches level 2 within 1e-7 if and only if it contains 16 given words. 24 programs, checked in integer
+   arithmetic. Such a set is rare: 33 of 1,314 random objectives have one, and I3322 has none at level 3.
+
 | Phase | State | Result |
 |---|---|---|
 | 1 Verified λ_max | done | Rump's Cholesky test and Higham sums; tighter than the old unproven rule, +0.5 to 4.5 µs per instance |
@@ -16,7 +43,7 @@ work below. Data: `results/pasc27/`. All runs: one Apple M4 laptop, 31 December 
 | 8 Mixed precision | done, small gain | FP32 then FP64 on the M4: +2 % at n = 7, +13 % at 16, +7 % at 28, +20 % at 52, nothing at 88; on a T4 +28 %, +26 %, +17 % at n = 7, 16, 28 and slower at 52 |
 | 9 Regime map | done | n = 7 to 88 against MOSEK and Clarabel on the M4, and on a T4 GPU |
 
-## The solver
+## The solver (first version)
 
 Not in the plan, and the largest gain: a batched interior-point method. Certified bounds per second,
 all cores of an Apple M4, certificate included:
@@ -73,8 +100,8 @@ The kernel is never trusted: every bound is proven afterwards in FP64 (`certify/
    instances undecided although a certificate had already settled them. Fractions published from it are
    slightly too high: 5.4 % instead of 6.4 to 6.9 % there.
 5. **Level 2 can suggest an advantage that does not exist.** In 43 of 100,000 instances at λ = 0.25 the level-2 value exceeds
-   the local bound, and level 3 proves that no quantum value does. After level 3, 88 of 3,000,000
-   instances stay open, I3322-like. They are candidates for a closer look (`atlas/open_cases.json`).
+   the local bound, and level 3 proves that no quantum value does. The first runs left 88 of 3,000,000
+   instances open, I3322-like. All 88 are now settled (`round2/open_cases.json`, `proofs/atlas_tail.npz`).
 6. **The violation fraction at λ = 1 is 0.99 %, not 2.5 %.** The published figure comes from the first 512
    seeds, an unlucky sample; the other five rows agree with the certified truth.
 
@@ -103,8 +130,12 @@ pytest -n auto
 python -m batchnpa.lattice.run                        # 35 s
 python -m batchnpa.lattice.analyze results/pasc27/lattice
 python -m batchnpa.bench.validate_masks --solver native --tol 1e-9
-python -m batchnpa.bench.atlas --family mixed --lam 0.25 --n 1000000 --chunk 16384 --no-walls
+python -m batchnpa.bench.atlas --family mixed --lam 0.25 --n 1000000 --chunk 16384 --no-walls --out results/pasc27/round2/atlas
 python -m batchnpa.bench.solvers --solvers native,mosek,mosek-moment,ipm,admm,clarabel --label cpu_m4   # MOSEK needs a licence
+python -m batchnpa.bench.duel --baseline <older checkout>          # paired with MOSEK; leave --baseline out if there is none
+python -m batchnpa.bench.open_cases results/pasc27/atlas/*_n1000000_nowalls.npz --proof proofs/atlas_tail.npz
+python -m batchnpa.lattice.deletion --proof proofs/i3322_core.json
+python proofs/verify_core.py && python proofs/verify_tail.py
 python -m batchnpa.bench.precision
 python -m batchnpa.bench.mosek_check --cases 1:400,1+AB:400,2:200,1+AB+AAB+ABB:20      # values; --server works without a licence
 python -m batchnpa.bench.figures

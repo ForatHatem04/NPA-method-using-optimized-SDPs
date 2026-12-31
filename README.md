@@ -7,18 +7,23 @@ coefficients change. Two batched solvers are included: an interior-point method 
 returns a **proven interval** (lower and upper bound) for every instance (native
 multi-threaded kernel, NumPy and JAX versions), and an ADMM that runs the whole batch through one compiled kernel in reduced precision.
 
-![Throughput and tightness](results/pasc27/figures/regime.png)
+![Throughput and time per million values](results/pasc27/figures/round2.png)
 
 **Results** (one Apple M4 laptop; details in [docs/PASC27.md](docs/PASC27.md)):
 
-- All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 35 s.
-  Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755.
 - Quantum values of 3 x 1,000,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
-  in 77, 32 and 29 s; 88 of the 3,000,000 stay open.
-- 3.8, 3.5, 2.2, 2.1 and 1.2 times more certified bounds per second than MOSEK at n = 7, 16, 28, 52 and 88
-  (MOSEK in the dual form it recommends, one process per core), and 4 to 200 times more than Clarabel.
-  Values agree with MOSEK to about 1e-9 at tolerance 1e-9 (1,020 instances).
-- On a Tesla T4 the interior point is 2 to 5 times faster than the ADMM and 5 to 12 times slower than the laptop (FP64 is slow on a T4).
+  in 25.7, 6.4 and 1.8 s, and none stays open. 23, 77 and 93 % of them need no SDP: a closed-form dual proves that the local
+  bound is the quantum value.
+- 7.6, 4.7, 2.9, 3.1 and 2.5 times more certified bounds per second than MOSEK at n = 7, 16, 28, 52 and 88
+  (paired runs, ten threads, MOSEK in the dual form it recommends), from coefficients to certified bounds.
+  Values agree: 1,040 instances solved by both at tolerance 1e-9, none of MOSEK's bounds below our proven lower bounds.
+- All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 30 s.
+  Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755, and a theorem that needs 24 programs
+  says exactly which subsets reach it.
+- [`proofs/`](proofs/): integer certificates for the 88 hardest inequalities and for that theorem, with two short checkers
+  that do not use this package.
+- On a Tesla T4 the interior point is 2 to 5 times faster than the ADMM and 8 to 19 times slower than the laptop (FP64 is slow on a T4,
+  and the GPU version does not have the third-order start and the Nesterov-Todd direction yet).
 
 Headline metric: certified bounds per second (and per joule) at a fixed accuracy.
 
@@ -145,8 +150,15 @@ included. The assumptions are IEEE 754 arithmetic and a BLAS without Strassen-ty
 NumPy, `solvers/ipm_jax.py` for GPUs). All instances share one feasible set, so they share its
 analytic center X_c. Because <F_k, X_c⁻¹> = 0 there, X_c and t X_c⁻¹ − C are strictly feasible for the
 primal and the dual of *every* objective C. Every iterate therefore carries a lower and an upper
-bound, and an instance can stop as soon as a target is proven. 9 to 12 iterations are typical. The C
-kernel is compiled on first use with the system compiler and starts in FP32.
+bound, and an instance can stop as soon as a target is proven. The native kernel moves this start along the central
+path with a third-order expansion that is again exactly feasible, starts in FP32, and uses the Nesterov-Todd direction where half
+a Schur matrix is worth an eigendecomposition (n >= 28 in FP32, n >= 52 in FP64). 8 to 10 iterations are typical. The C
+kernel is compiled on first use with the system compiler.
+
+**Quantum values** (`screen/flow.py`, `screen/seesaw.py`, `screen/chain.py`, `bench/atlas.py`). `flow.upper(cg)` returns closed-form
+upper bounds for 3322 in 0.014 us each; they equal the local bound whenever no no-signalling box beats it. Lower bounds come from explicit
+strategies: random see-saw starts in dimension 2 to 4, then strategies of dimension 8 to 40 grown from the I3322 chain.
+`certify/decide.py` compares such intervals with outward rounding.
 
 **Row masks** (`builder/masks.py`). `solve(..., mask=m)` restricts instance i to the rows with
 `m[i, j] = True`, in both solvers and in the certificate, so one batch can hold relaxations of
@@ -189,18 +201,21 @@ batchnpa/
   builder/   reduce.py, operators.py, moment.py, objectives.py, masks.py
   solvers/   ipm_native.py, ipm.py, ipm_jax.py (interior point), admm_jax.py, admm_numpy.py,
              polyproj.py, common.py, reference.py
-  native/    C kernels (interior point, see-saw), compiled on first use
-  certify/   bounds.py (upper), inner.py (lower), verified.py (Rump's Cholesky test)
-  screen/    certificate reuse: walls, orbits, transfer LP, see-saw strategies
-  lattice/   moment selection: symmetry, certified values of all subsets, exact checks
+  native/    C kernels (interior point, see-saw, closed-form duals, certificates), compiled on first use
+  certify/   bounds.py (upper), inner.py (lower), verified.py (Rump's Cholesky test), decide.py (comparisons),
+             exact.py (integer witnesses)
+  screen/    flow.py (closed-form duals), seesaw.py and chain.py (strategies); certificate reuse: walls, orbits, transfer LP
+  lattice/   moment selection: symmetry, certified values of all subsets, the row theorem (deletion.py), exact checks
   hierarchy.py, check_hierarchy.py   exact rational certificates
   parallel/  devices.py (CPU/GPU device sharding)
-  bench/     atlas, solvers, precision, validate_masks, mosek_check, escalate, open_cases, figures;
+  bench/     atlas, duel (paired runs against MOSEK), solvers, precision, validate_masks, mosek_check, escalate,
+             open_cases, figures;
              run, sweep, census, compare, replay, cpu_baseline, safety, energy, roofline, runlog
   pilot/     CHSH level-1 pilot with exact certificates (see below)
 bench_remote/  Modal app, Colab/Kaggle notebook, Slurm script
 notebooks/   chsh_gpu.ipynb (pilot on a free GPU)
-results/pasc27/  data and figures of docs/PASC27.md
+proofs/      integer certificates and independent checkers
+results/pasc27/  data and figures of docs/PASC27.md (round2/: the current results)
 benchmarks/  pilot results (CPU) and benchmarks/runs/ (CPU, T4, L4, A100 run logs)
 tests/
 ```

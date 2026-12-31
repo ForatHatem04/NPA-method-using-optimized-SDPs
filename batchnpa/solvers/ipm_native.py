@@ -9,6 +9,9 @@ What is different from the NumPy version, besides the language:
       y_0 = y_c,   Z_0 = t X_c^-1 - C,   t = 1.3 lambda_max(L^T C L),  X_c = L L^T,
 
   strictly feasible for the primal and the dual of *every* objective C: <F_k, Z_0> = -w_k.
+  Without a row mask the kernel starts further along the central path (``series``): the derivatives of
+  the path at X_c need only H^-1, H_kl = <F_k, X_c^-1 F_l X_c^-1>, shared by all instances, and the
+  path truncated after the third order is still exactly feasible (native/ipm.c, series_start).
   The method then stays dual feasible, so each iterate carries a valid upper bound and an
   instance can stop as soon as a target is proven (``target``). For a row mask the principal
   submatrix of X_c is still interior but not central; the dual start is then infeasible and the
@@ -17,6 +20,10 @@ What is different from the NumPy version, besides the language:
   thread works on its own instance with its core's vector unit. On an Apple M4 the
   NumPy version loses a factor 2 to 4 when all cores are busy, because its matrix products
   share one matrix unit per core cluster.
+
+* Directions. HKM needs all of X^-1 F_l Z. The Nesterov-Todd direction replaces it by W F_l W, which is
+  symmetric, so half of the Schur matrix work remains, for one eigendecomposition per iteration
+  (native/ipm_nt.h). ``default_direction`` says from which size on that pays.
 
 * Mixed precision (``single_gap`` > 0): the iteration runs in FP32, whose vectors are twice as wide,
   until the relative gap is below single_gap, and continues in FP64 from that state. If a
