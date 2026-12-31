@@ -1,47 +1,61 @@
 {
- "remote": true,
+ "remote": false,
  "tol": 1e-09,
  "rows": [
   {
    "level": "1",
-   "instances": 20,
+   "instances": 400,
    "mosek_below_our_lower_bound": 0,
-   "mosek_excess_median": 8.310065311532389e-10,
-   "mosek_excess_max": 3.842307159971968e-09,
-   "our_width_median": 2.8868386378219423e-10,
-   "our_width_max": 1.5422644314068743e-09,
-   "i3322_mosek": 0.3750000050460899,
+   "mosek_excess_median": 6.483361363399709e-10,
+   "mosek_excess_max": 6.340142136134463e-09,
+   "our_width_median": 3.306233859723127e-10,
+   "our_width_max": 3.4987039320004472e-09,
+   "i3322_mosek": 0.3750000063630676,
    "i3322_ours": [
-    0.37499999976291754,
-    0.3750000003766601
+    0.3749999997618134,
+    0.3750000003237044
    ]
   },
   {
    "level": "1+AB",
-   "instances": 30,
+   "instances": 400,
    "mosek_below_our_lower_bound": 0,
-   "mosek_excess_median": 3.829543955997388e-10,
-   "mosek_excess_max": 3.498714867560689e-08,
-   "our_width_median": 4.202638766089865e-10,
-   "our_width_max": 2.227314486277363e-09,
-   "i3322_mosek": 0.25147094152994137,
+   "mosek_excess_median": 3.3919312285616934e-10,
+   "mosek_excess_max": 1.4243248262908072e-08,
+   "our_width_median": 2.9468387446450535e-10,
+   "our_width_max": 2.851462383283566e-09,
+   "i3322_mosek": 0.25147091552168876,
    "i3322_ours": [
-    0.251470897744543,
-    0.2514708981315594
+    0.2514708976966781,
+    0.25147089789505983
    ]
   },
   {
    "level": "2",
-   "instances": 12,
+   "instances": 200,
    "mosek_below_our_lower_bound": 0,
-   "mosek_excess_median": 6.849261013640564e-10,
-   "mosek_excess_max": 2.598844099721435e-09,
-   "our_width_median": 3.7288319661331696e-10,
-   "our_width_max": 1.5161434229170793e-09,
-   "i3322_mosek": 0.2509397248174901,
+   "mosek_excess_median": 3.0949660947263406e-10,
+   "mosek_excess_max": 1.0756477564732606e-08,
+   "our_width_median": 2.59599408404218e-10,
+   "our_width_max": 1.7401143688558354e-09,
+   "i3322_mosek": 0.2509397350517264,
    "i3322_ours": [
-    0.25093972159601313,
-    0.25093972176192075
+    0.25093972159602135,
+    0.2509397217606607
+   ]
+  },
+  {
+   "level": "1+AB+AAB+ABB",
+   "instances": 20,
+   "mosek_below_our_lower_bound": 0,
+   "mosek_excess_median": 1.9828430952958464e-10,
+   "mosek_excess_max": 2.323684184665262e-09,
+   "our_width_median": 1.8945140029482057e-10,
+   "our_width_max": 7.099488450257027e-10,
+   "i3322_mosek": 0.25088953398781577,
+   "i3322_ours": [
+    0.25088953163968275,
+    0.25088953229970473
    ]
   }
  ]

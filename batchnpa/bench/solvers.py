@@ -31,7 +31,9 @@ from pathlib import Path
 
 import numpy as np
 
-CASES = {"1": 4096, "1+AB": 4096, "2": 1024, "1+AB+AAB+ABB": 64, "3": 16}
+CASES = {"1": 4096, "1+AB": 4096, "2": 1024, "1+AB+AAB+ABB": 256, "3": 128}
+# solvers below about 4 bounds/s at n = 88 get the first 4 instances per core there
+SLOW = {"ipm", "clarabel", "clarabel-cvxpy", "mosek-moment"}
 # the native kernel gets this many times more instances, so that its runs last long enough to time
 NATIVE_FACTOR = 4
 _B: dict = {}
@@ -331,14 +333,16 @@ def main(argv=None):
                 up, wall, solve = ipm_jax(level, cg, args.tol)
                 extra["solves_per_s"] = B / solve                # without the certificate, which runs on the host
             else:
-                chunk = max(1, min(32, B // (4 * args.cores)))
-                _, up, wall = pooled(kind, level, cg, args.cores, args.tol, chunk)
-            ex = (up - lower) / (1 + np.abs(lower))
-            rows.append({"level": level, "n": n, "solver": kind, "batch": B, "cores": args.cores,
-                         "bounds_per_s": B / wall, "excess_median": float(np.median(ex)),
+                b = min(B, 4 * args.cores) if kind in SLOW and n > 60 else B
+                chunk = max(1, min(32, b // (8 * args.cores)))
+                _, up, wall = pooled(kind, level, cg[:b], args.cores, args.tol, chunk)
+            b, low = len(up), lower[: len(up)]
+            ex = (up - low) / (1 + np.abs(low))
+            rows.append({"level": level, "n": n, "solver": kind, "batch": b, "cores": args.cores,
+                         "bounds_per_s": b / wall, "excess_median": float(np.median(ex)),
                          "excess_p99": float(np.percentile(ex, 99)), "excess_max": float(ex.max()),
-                         "below_proven_lower": int((up < lower).sum()), **extra})
-            print(f"n={n:3d} {kind:15s} {B / wall:10.1f} bounds/s  excess median {np.median(ex):.1e} "
+                         "below_proven_lower": int((up < low).sum()), **extra})
+            print(f"n={n:3d} {kind:15s} {b / wall:10.1f} bounds/s  excess median {np.median(ex):.1e} "
                   f"p99 {np.percentile(ex, 99):.1e} max {ex.max():.1e} "
                   f"{extra if extra else ''}", flush=True)
             save()
