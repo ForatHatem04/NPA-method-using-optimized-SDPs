@@ -12,7 +12,8 @@ others. Solvers:
   clarabel   Clarabel called directly on the small moment-form SDP, one process per core
   clarabel-cvxpy   Clarabel through CVXPY, the reference path used in earlier tables
   mosek      MOSEK's task API on the same moment-form SDP, one process per core (needs a
-             licence; skipped without one)
+             licence; skipped without one). bench.mosek_check compares values without a
+             licence, through MOSEK's public demo server
 
 Every solver's dual matrix goes through the same certificate, and that time is included.
 Reported: bounds/s over all cores, and the certified excess (bound minus the best proven
@@ -95,6 +96,8 @@ def _mosek(ms, w):
     if "env" not in _B:
         _B["env"] = mosek.Env()
     with _B["env"].Task() as t:
+        if os.environ.get("BATCHNPA_MOSEK_SERVER"):    # solve remotely: checks values, not timings
+            t.putoptserverhost(os.environ["BATCHNPA_MOSEK_SERVER"])
         t.putintparam(mosek.iparam.num_threads, 1)
         for q in (mosek.dparam.intpnt_co_tol_rel_gap, mosek.dparam.intpnt_co_tol_pfeas,
                   mosek.dparam.intpnt_co_tol_dfeas):
@@ -114,9 +117,10 @@ def _mosek(ms, w):
         t.putobjsense(mosek.objsense.maximize)
         t.optimize()
         u = np.array(t.gety(mosek.soltype.itr))
+    # dual feasibility for a maximization: Z = sum_t u_t A_t is PSD and <F_k, Z> = -w_k; Y = -Z
     Y = np.zeros((ms.n, ms.n))
-    np.add.at(Y, (i, j), -np.where(i == j, 1.0, 0.5) * u)
-    return -(Y + Y.T - np.diag(np.diag(Y)))
+    Y[i, j] = Y[j, i] = -np.where(i == j, 1.0, 0.5) * u
+    return Y
 
 
 def _work(job):
@@ -186,11 +190,36 @@ def ipm_jax(level, cg, tol):
     ms = _structure(level)
     C, off = objective_matrices(ms, cg)
     s = BatchedIPMJax(ms, tol)
-    s.solve(C, off)
-    t0 = time.perf_counter()
+    s.solve(C, off)                                                          # compile
+    walls = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        r = s.solve(C, off)
+        up = certify_batch(ms, C, off, r.Y, chunk=64)["bound"]
+        walls.append(time.perf_counter() - t0)
+    return up, float(np.median(walls))
+
+
+def _device(kinds):
+    """The JAX device, if a JAX solver runs."""
+    if not {"admm", "ipm-jax"} & set(kinds):
+        return None
+    import jax
+    d = jax.devices()[0]
+    return f"{d.platform}: {d.device_kind}"
+
+
+def proven_lower(level, cg):
+    """Tight proven lower bounds, the reference for the certified excess."""
+    from ..builder import objective_matrices
+    from ..builder.objectives import cg_group_map
+    from ..certify import certify_interval
+    from ..solvers.ipm_native import make_ipm
+    ms = _structure(level)
+    C, off = objective_matrices(ms, cg)
+    s = make_ipm(ms, 1e-10)
     r = s.solve(C, off)
-    up = certify_batch(ms, C, off, r.Y)["bound"]
-    return up, time.perf_counter() - t0
+    return certify_interval(ms, C, cg @ cg_group_map(ms), off, r.y, r.Y, s.G0, s.mu0)[0]
 
 
 def native(level, cg, args):
@@ -241,13 +270,13 @@ def main(argv=None):
 
     def save():                                        # after every row: a late failure loses nothing
         (args.out / f"{args.label}.json").write_text(json.dumps(
-            {"settings": {k: str(v) for k, v in vars(args).items() if k != "out"}, "rows": rows},
+            {"device": _device(kinds), "settings": {k: str(v) for k, v in vars(args).items() if k != "out"}, "rows": rows},
             indent=1) + "\n")
     for level in args.levels.split(","):
         B = max(args.cores, int(CASES.get(level, 64) * args.scale))
         cg = random_batch(I3322_SCENARIO, B, seed_base=args.seed)
         n = _structure(level).n
-        lower, _, _ = pooled("ipm", level, cg, args.cores, 1e-10, 4)         # best proven lower bounds
+        lower = proven_lower(level, cg)
         for kind in kinds:
             extra = {}
             if kind == "admm":

@@ -16,12 +16,13 @@ An instance is settled when upper - lower <= eps = delta (L - L_min). Stages:
   sdp_1AB   certified 1+AB bound: settles every instance without an advantage;
   seesaw    a few qubit restarts for the instances that may have one;
   sdp_2     certified level-2 bound;
-  seesaw+   many restarts in local dimension 2, 3, 4 for what is still open (one pass at the end).
+  seesaw+   many restarts in local dimension 2, 3, 4 for what is still open (one pass at the end);
+  sdp_3     certified bounds at 1+AB+AAB+ABB (n = 52), then level 3 (n = 88), for the rest;
+  seesaw++  a last, long search.
 
 Every stage stops an instance as soon as its proof suffices: an SDP when its certified bound
 falls below lower + eps, a see-saw when its value reaches upper - eps / 2. Instances open after all
-stages have a gap between dimension 4 and level 2, as I3322 does; they
-are ranked by that gap.
+stages have a gap between dimension 4 and level 3, as I3322 does; they are ranked by that gap.
 
 --truth also solves every instance at both levels (not counted in the times) to check the
 labels and to measure how often 1+AB is already exact. --no-walls is the baseline: the same
@@ -40,17 +41,18 @@ class Bounds:
     """Certified level bounds for batches of CG vectors (native kernel in threads, or NumPy)."""
 
     def __init__(self, sc, tol, threads):
-        from ..builder import build_moment_structure
-        from ..solvers.ipm_native import make_ipm
-        self.threads = threads
-        self.ms = {lvl: build_moment_structure(sc, lvl) for lvl in ("1+AB", "2")}
-        self.ipm = {lvl: make_ipm(ms, tol, threads=threads) for lvl, ms in self.ms.items()}
+        self.sc, self.tol, self.threads, self.ms, self.ipm = sc, tol, threads, {}, {}
 
     def __call__(self, lvl, cg, target=None, lower=False, chunk=8192):
         """Upper bounds, stopping at ``target`` where that is proven; or (lower, upper)."""
         from ..builder import objective_matrices
         from ..builder.objectives import cg_group_map
         from ..certify import certify_batch, certify_interval
+        if lvl not in self.ms:
+            from ..builder import build_moment_structure
+            from ..solvers.ipm_native import make_ipm
+            self.ms[lvl] = build_moment_structure(self.sc, lvl)
+            self.ipm[lvl] = make_ipm(self.ms[lvl], self.tol, threads=self.threads)
         ms, ipm = self.ms[lvl], self.ipm[lvl]
         lo, up = np.empty(len(cg)), np.empty(len(cg))
         for s in range(0, len(cg), chunk):
@@ -133,20 +135,22 @@ def main(argv=None):
     args.workers = args.workers or os.cpu_count() or 1
     lib = Library.empty(sc)
     bounds = Bounds(sc, args.tol, args.workers)
-    bounds("1+AB", cg[:2]), bounds("2", cg[:2])                              # start-up, not timed
+    for lvl in ("1+AB", "2", "1+AB+AAB+ABB", "3"):                           # start-up, not timed
+        bounds(lvl, cg[:1])
     pool = None
     if not args.no_walls:                                                   # the wall LPs are Python
         pool = ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn"))
         list(pool.map(abs, range(4 * args.workers)))
     d0, d, err = cg_to_corr(sc, cg)
-    plans = {"seesaw": [(2, args.restarts, args.iters)], "seesaw+": [(2, 48, 200), (3, 48, 200), (4, 24, 200)]}
+    plans = {"seesaw": [(2, args.restarts, args.iters)], "seesaw+": [(2, 48, 200), (3, 48, 200), (4, 24, 200)],
+             "seesaw++": [(2, 200, 1000), (3, 200, 1000), (4, 40, 600)]}
     seesaw_native(sc, d[:2])
 
     lo, up = L.copy(), np.full(N, np.inf)
-    names_st = ["walls", "sdp_1AB", "seesaw", "sdp_2", "seesaw+"]
+    names_st = ["walls", "sdp_1AB", "seesaw", "sdp_2", "seesaw+", "sdp_3", "seesaw++"]
     stage = np.full(N, -1)                                                  # index into names_st
     t = {k: 0.0 for k in names_st + ["library"]}
-    n_sdp = {"1+AB": 0, "2": 0}
+    n_sdp = {"1+AB": 0, "2": 0, "1+AB+AAB+ABB": 0, "3": 0}
     curve = []
 
     def mark(ids, st):
@@ -184,6 +188,12 @@ def main(argv=None):
             rest = mark(rest, key)
         return rest
 
+    def bound(lvl, key, rest):
+        u = timed(key, lambda: bounds(lvl, cg[rest], lo[rest] + eps[rest]))
+        up[rest] = np.minimum(up[rest], u)
+        n_sdp[lvl] += len(rest)
+        return mark(rest, key)
+
     start = time.perf_counter()
     for s in range(0, N, args.chunk):
         ids = np.arange(s, min(N, s + args.chunk))
@@ -194,12 +204,6 @@ def main(argv=None):
         rest = mark(ids, "walls")
         walls = len(ids) - len(rest)
         found = []
-
-        def bound(lvl, key, rest):
-            u = timed(key, lambda: bounds(lvl, cg[rest], lo[rest] + eps[rest]))
-            up[rest] = np.minimum(up[rest], u)
-            n_sdp[lvl] += len(rest)
-            return mark(rest, key)
 
         solved = rest
         if len(rest):
@@ -216,7 +220,12 @@ def main(argv=None):
             timed("library", grow)
         curve.append({"start": int(s), "library": size, "n": len(ids), "walls": walls,
                       "open": int(len(rest))})
-    strategies("seesaw+", np.flatnonzero(stage < 0), [], N)                  # one pass at the end
+    rest = strategies("seesaw+", np.flatnonzero(stage < 0), [], N)           # one pass at the end
+    after_level2 = len(rest)
+    for lvl in ("1+AB+AAB+ABB", "3"):
+        if len(rest):
+            rest = bound(lvl, "sdp_3", rest)
+    strategies("seesaw++", rest, [], N + 1)
     wall = time.perf_counter() - start
 
     rnd = np.arange(N) >= len(s_names)
@@ -230,13 +239,19 @@ def main(argv=None):
            "fraction_advantage_excluded": frac(up <= L + eps),
            "fraction_settled": {k: frac(stage == j) for j, k in enumerate(names_st)},
            "fraction_quantum_value_certified": frac(stage >= 0), "fraction_open": frac(stage < 0),
+           "open_after_level2_including_seeds": after_level2,
            "curve": curve}
     if args.truth:
         l1, u1 = bounds("1+AB", cg, lower=True)
         l2, u2 = bounds("2", cg, lower=True)
         out["truth"] = {
-            "contradictions": int((lo > u2).sum() + (l2 > u1).sum() + (up < L).sum()),
-            "wrong_no_advantage_labels": int(((up <= L + eps) & (l2 > L + eps)).sum()),
+            # an explicit strategy above a certified bound, or levels out of order: impossible
+            "contradictions": int((lo > u2).sum() + (lo > up).sum() + (l2 > u1).sum() + (up < L).sum()),
+            # "no advantage" from a bound up to level 2 needs the level-2 value to agree
+            "wrong_no_advantage_labels": int(((up <= L + eps) & (l2 > L + eps)
+                                              & (stage < names_st.index("sdp_3")) & (stage >= 0)).sum()),
+            # not an error: level 2 exceeds the local bound, level 3 proves that no quantum value does
+            "level2_suggests_advantage_level3_excludes_it": int(((up <= L + eps) & (l2 > L + eps)).sum()),
             "level2_interval_max": float(((u2 - l2) / eps * args.delta).max()),
             "fraction_1AB_exact": frac(l1 - u2 <= eps), "fraction_1AB_not_exact": frac(l1 - u2 > eps)}
     if pool is not None:

@@ -1,0 +1,48 @@
+{
+ "remote": true,
+ "tol": 1e-09,
+ "rows": [
+  {
+   "level": "1",
+   "instances": 20,
+   "mosek_below_our_lower_bound": 0,
+   "mosek_excess_median": 8.310065311532389e-10,
+   "mosek_excess_max": 3.842307159971968e-09,
+   "our_width_median": 2.8868386378219423e-10,
+   "our_width_max": 1.5422644314068743e-09,
+   "i3322_mosek": 0.3750000050460899,
+   "i3322_ours": [
+    0.37499999976291754,
+    0.3750000003766601
+   ]
+  },
+  {
+   "level": "1+AB",
+   "instances": 30,
+   "mosek_below_our_lower_bound": 0,
+   "mosek_excess_median": 3.829543955997388e-10,
+   "mosek_excess_max": 3.498714867560689e-08,
+   "our_width_median": 4.202638766089865e-10,
+   "our_width_max": 2.227314486277363e-09,
+   "i3322_mosek": 0.25147094152994137,
+   "i3322_ours": [
+    0.251470897744543,
+    0.2514708981315594
+   ]
+  },
+  {
+   "level": "2",
+   "instances": 12,
+   "mosek_below_our_lower_bound": 0,
+   "mosek_excess_median": 6.849261013640564e-10,
+   "mosek_excess_max": 2.598844099721435e-09,
+   "our_width_median": 3.7288319661331696e-10,
+   "our_width_max": 1.5161434229170793e-09,
+   "i3322_mosek": 0.2509397248174901,
+   "i3322_ours": [
+    0.25093972159601313,
+    0.25093972176192075
+   ]
+  }
+ ]
+}

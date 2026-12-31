@@ -120,3 +120,26 @@ def test_jax_backend_matches():
         assert (lo <= up).all() and (up - lo).max() < 1e-6
         assert (np.maximum(lo, a) <= np.minimum(up, b)).all()
         assert np.abs(r.iters - q.iters).max() <= 3
+
+
+def test_jax_backend_is_robust_and_stops_at_a_target():
+    """300 random instances all converge (a truncated Lanczos step rule lost about 1 %), and a
+    target ends an instance early with a valid proof."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    from batchnpa.builder import deterministic_points
+    from batchnpa.solvers.ipm_jax import BatchedIPMJax
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    cg = random_batch(I3322_SCENARIO, 300, seed_base=1)
+    C, off = objective_matrices(ms, cg)
+    s = BatchedIPMJax(ms, 1e-8)
+    r = s.solve(C, off)
+    up = certify_batch(ms, C, off, r.Y)["bound"]
+    lo = certify_lower(ms, cg @ cg_group_map(ms), off, r.y, s.G0, s.mu0)
+    assert (lo <= up).all() and (up - lo).max() < 1e-5
+    v = cg @ deterministic_points(I3322_SCENARIO).T
+    target = v.max(1) + 1e-4 * (v.max(1) - v.min(1))
+    q = s.solve(C, off, target=target)
+    hit = q.meta["target_reached"]
+    assert (certify_batch(ms, C, off, q.Y)["bound"][hit] <= target[hit]).all()
+    assert hit.mean() > 0.9 and q.iters.sum() < r.iters.sum()
