@@ -8,10 +8,11 @@ of the shared feasible set. What is chosen for GPUs:
   synchronisation inside. Finished instances are frozen, and every instance returns its best
   iterate. The loop ends when a quarter of the batch is left; those instances are gathered into
   a batch of a quarter of the size and finished there.
-* Schur matrix without scatter operations: with the entries of every group padded to a common
-  length g, T_l = X^-1[:, p_l] Z[q_l, :] is one batched (n x g)(g x n) product, and
-  M_kl = sum over the entries of group k of T_l is a gather and a sum. That is about 2 m n^2 g
-  flops, against m^2 n^2 for M = V V^T.
+* Schur matrix without scatter operations: with the entries of a group padded to a length g,
+  T_l = X^-1[:, p_l] Z[q_l, :] is one batched (n x g)(g x n) product, and M_kl = sum over the
+  entries of group k of T_l is a gather and a sum. Groups are sorted by size and padded within
+  classes of similar size (padding all of them to the largest one costs 2 to 4 times more), and
+  only the blocks on and below the diagonal are formed.
 * Step lengths need few digits, so their eigenvalue is always computed in FP32: batched Jacobi for
   n <= 32 (ten times faster than FP64 on a T4), else a Lanczos run of 24 steps with full
   reorthogonalization, whose smallest Ritz value minus its residual is a good estimate from below.
@@ -40,6 +41,21 @@ SHIFTS = 32                                                 # Sturm counts per m
 TAIL = 4                                                    # the last 1/TAIL of a batch is regrouped
 
 
+def _size_classes(size: np.ndarray, most: int = 4) -> list:
+    """Splits ascending group sizes into at most ``most`` ranges (a, b) with the least padding."""
+    m = len(size)
+    cuts = [0, *(np.flatnonzero(np.diff(size)) + 1).tolist(), m]          # only where the size changes
+    best = {0: (0, [])}                                                   # end -> (cost, ranges)
+    for _ in range(most):
+        for b in cuts[:0:-1]:
+            for a in cuts[: cuts.index(b)]:
+                if a in best:
+                    cost = best[a][0] + (b - a) * int(size[b - 1])
+                    if b not in best or cost < best[b][0]:
+                        best[b] = (cost, best[a][1] + [(a, b)])
+    return best[m][1]
+
+
 def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype: str = "float64"):
     import jax
     import jax.numpy as jnp
@@ -48,6 +64,7 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype:
     n, single = ms.n, dtype == "float32"
     tiny, eps = (1e-30, 1e-6) if single else (1e-300, 1e-15)
     free = np.flatnonzero(~ms.fixed_mask)
+    free = free[np.argsort(ms.counts[free], kind="stable")]        # groups by size
     m, g = len(free), int(ms.counts[free].max())
     col = np.full(ms.G, m)                                  # fixed groups -> dummy variable m
     col[free] = np.arange(m)
@@ -58,8 +75,11 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype:
     for k in range(m):
         e = np.flatnonzero(c.ravel() == k)
         ent[k, : len(e)] = e
-    rows = jnp.asarray(np.where(ent < n * n, ent // n, n))  # index n: a row of zeros
-    cols = jnp.asarray(np.where(ent < n * n, ent % n, n))
+    classes = _size_classes(ms.counts[free])
+    part = lambda a, b: ent[a:b, : int(ms.counts[free[b - 1]])]
+    rows = [jnp.asarray(np.where(part(*q) < n * n, part(*q) // n, n)) for q in classes]     # index n: zeros
+    cols = [jnp.asarray(np.where(part(*q) < n * n, part(*q) % n, n)) for q in classes]
+    ents = [jnp.asarray(part(*q)) for q in classes]
     entj = jnp.asarray(ent)
     eye = jnp.eye(n, dtype=dtype)
 
@@ -72,10 +92,17 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype:
 
     def schur(Xi, Z, unused):
         B = Xi.shape[0]
-        A = jnp.pad(Xi, ((0, 0), (0, 0), (0, 1)))[:, :, rows].transpose(0, 2, 1, 3)       # (B, m, n, g)
-        D = jnp.pad(Z, ((0, 0), (0, 1), (0, 0)))[:, cols]                                 # (B, m, g, n)
-        P = jnp.pad((A @ D).reshape(B, m, n * n), ((0, 0), (0, 0), (0, 1)))
-        M = sym(P[:, :, entj].sum(axis=3))
+        Xp, Zp = jnp.pad(Xi, ((0, 0), (0, 0), (0, 1))), jnp.pad(Z, ((0, 0), (0, 1), (0, 0)))
+        M = jnp.zeros((B, m, m), dtype)
+        for u, (a, b) in enumerate(classes):
+            A = Xp[:, :, rows[u]].transpose(0, 2, 1, 3)                                   # (B, m_u, n, g_u)
+            P = jnp.pad((A @ Zp[:, cols[u]]).reshape(B, b - a, n * n), ((0, 0), (0, 0), (0, 1)))
+            for (c, d), e in zip(classes[: u + 1], ents):                                 # classes of smaller groups
+                block = P[:, :, e].sum(axis=3)
+                if a == c:
+                    M = M.at[:, a:b, a:b].set(sym(block))
+                else:
+                    M = M.at[:, a:b, c:d].set(block).at[:, c:d, a:b].set(T(block))
         i = jnp.arange(m)
         return M.at[:, i, i].set(jnp.where(unused, 1.0, M[:, i, i] * (1 + eps)))
 
@@ -231,7 +258,8 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype:
         s = jax.lax.while_loop(cond, body, s)
         return s["by"], s["bZ"], s["bg"], s["bi"], s["hit"], s["live"]
 
-    return jax.jit(begin), jax.jit(run), free, 8 * m * n * n
+    widest = max((b - a) * (n * n + 2 * n * int(ms.counts[free[b - 1]])) for a, b in classes)
+    return jax.jit(begin), jax.jit(run), free, 8 * (widest + 2 * m * m)
 
 
 class BatchedIPMJax:
@@ -239,7 +267,7 @@ class BatchedIPMJax:
 
     def __init__(self, ms: MomentStructure, tol: float = 1e-8, max_iter: int = 40, patience: int = 3,
                  batch: int | None = None, device=None, single_gap: float | None = None):
-        """batch: instances per device call (default: as many as keep the T_l within 2 GB).
+        """batch: instances per device call (default: as many as fit into about 2 GB).
         single_gap: relative gap at which FP32 hands over to FP64; 0: FP64 only. Default: 1e-2 on
         accelerators, 0 on a CPU."""
         import jax

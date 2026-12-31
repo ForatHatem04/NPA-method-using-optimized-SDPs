@@ -103,6 +103,17 @@ def test_cglmp3_more_outcomes():
     assert lo[0] - 1e-7 <= 1 + np.sqrt(11 / 3) <= up[0] + 1e-7 and up[0] - lo[0] < 1e-5
 
 
+def test_size_classes_cover_all_groups_with_little_padding():
+    from batchnpa.solvers.ipm_jax import _size_classes
+    for level in ("1", "1+AB", "2", "1+AB+AAB+ABB"):
+        ms = build_moment_structure(I3322_SCENARIO, level)
+        size = np.sort(ms.counts[~ms.fixed_mask])
+        c = _size_classes(size)
+        assert c[0][0] == 0 and c[-1][1] == len(size) and all(p[1] == q[0] for p, q in zip(c, c[1:]))
+        assert sum((b - a) * size[b - 1] for a, b in c) <= 1.15 * size.sum()
+    assert _size_classes(np.array([3])) == [(0, 1)]
+
+
 def test_jax_backend_matches():
     jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", True)
