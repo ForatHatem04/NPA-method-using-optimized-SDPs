@@ -23,7 +23,7 @@ def check(path, tolerance, comparison_tolerance):
         fresh = solve_family(run["family"], run["level"], tolerance)
         slack = float(bound) - fresh["scs_estimate"]
         rows.append({"family": run["family"], "level": run["level"],
-                     "certified_bound": float(bound),
+                     "certified_bound": float(bound), "solver": fresh["solver"],
                      "scs_estimate": fresh["scs_estimate"], "slack": slack})
     worst = min(row["slack"] for row in rows)
     return {"scs_version": scs.__version__, "cvxpy": cp.__version__,

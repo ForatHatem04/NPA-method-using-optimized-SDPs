@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from pathlib import Path
 
 import cvxpy as cp
@@ -38,6 +39,8 @@ from .builder import (FAMILIES, LEVELS, build_moment_structure, cg_words, full_t
 
 SCALE = 1 << 32
 TOLERANCE = 1e-8
+MAX_GAP = 1e-5          # largest accepted (exact bound - solver value)
+SCS_MAX_ITERS = 20000   # the relaxations SCS can solve need fewer than 1000
 
 
 def _integers(values, name):
@@ -118,7 +121,10 @@ def verify(ms, weights, joint, proof):
 
 
 def solve_family(name, level, tolerance=TOLERANCE):
-    """Solve one relaxation with SCS and return its record with an exact bound."""
+    """Solve one relaxation and return its record with an exact bound.
+
+    ``scs_estimate`` is the value of the solver named in ``solver`` (SCS, or Clarabel
+    where SCS stalls); the key keeps the name used in the stored records."""
     sc, bell = FAMILIES[name]
     ms = build_moment_structure(sc, level)
     groups, joint = coefficients(ms)
@@ -134,9 +140,17 @@ def solve_family(name, level, tolerance=TOLERANCE):
     constraints = [psd, positive, m[ms.fixed_mask] == ms.fixed_vals[ms.fixed_mask],
                    m <= 1, m >= -1]
     problem = cp.Problem(cp.Maximize(weights @ m), constraints)
-    estimate = problem.solve(solver="SCS", eps=tolerance, max_iters=200000)
-    if problem.status != cp.OPTIMAL:
-        raise RuntimeError(f"{name} level {level}: SCS returned {problem.status}")
+    # The solver only proposes a dual; verify() turns any proposal into an exact bound.
+    # SCS 3.4 stalls near 1e-7 on I3322 level 2, so an interior-point solve takes over there.
+    solver = "SCS"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)   # "may be inaccurate": gated on the exact bound
+        estimate = problem.solve(solver="SCS", eps=tolerance, max_iters=SCS_MAX_ITERS)
+        if problem.status != cp.OPTIMAL:
+            solver, tol = "CLARABEL", max(tolerance, 1e-9)
+            estimate = problem.solve(solver=solver, tol_gap_abs=tol, tol_gap_rel=tol, tol_feas=tol)
+    if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+        raise RuntimeError(f"{name} level {level}: {solver} returned {problem.status}")
 
     eigenvalues, vectors = np.linalg.eigh(psd.dual_value)
     factor = vectors * np.sqrt(np.maximum(eigenvalues, 0.0))
@@ -147,8 +161,11 @@ def solve_family(name, level, tolerance=TOLERANCE):
              "psd_factor": np.rint(factor * SCALE).astype(int).tolist(),
              "probability_multipliers": np.rint(multipliers * SCALE).astype(int).tolist()}
     numerator, denominator = verify(ms, weights, joint, proof)
+    if not numerator / denominator - estimate <= MAX_GAP:
+        raise RuntimeError(f"{name} level {level}: the exact bound is {numerator / denominator}, "
+                           f"but {solver} ({problem.status}) reported {estimate}")
     return {"family": name, "level": ms.level, "matrix_size": ms.n, "groups": ms.G,
-            "local_bound": int(round(local)), "scs_estimate": float(estimate),
+            "local_bound": int(round(local)), "solver": solver, "scs_estimate": float(estimate),
             "upper_numerator": numerator, "upper_denominator": denominator,
             "proof": proof}
 
