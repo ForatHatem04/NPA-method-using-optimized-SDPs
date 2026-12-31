@@ -1,0 +1,80 @@
+"""Symmetry reduction and certified values of the I3322 moment-selection lattice."""
+from math import comb
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from batchnpa.builder import (I3322_SCENARIO, build_moment_structure, i3322, level_mask,
+                              masks_from_bits)
+from batchnpa.lattice.analyze import best_per_k, full_table, subset_min, superset_max, thresholds
+from batchnpa.lattice.small_sdp import SubsetSolver
+from batchnpa.lattice.symmetry import (apply_action, canonical, orbit_table, popcount, row_action,
+                                       stabilizer)
+
+TABLE = Path(__file__).resolve().parents[1] / "results/pasc27/lattice/lattice.npz"
+
+
+@pytest.fixture(scope="module")
+def setup():
+    ms = build_moment_structure(I3322_SCENARIO, "2")
+    H = stabilizer(ms, i3322())
+    perms = row_action(ms, H)
+    return ms, H, perms, orbit_table(perms, 21)
+
+
+def test_orbits(setup):
+    ms, H, perms, T = setup                              # Burnside is checked in orbit_table
+    assert len(H) == 8 and len(T["reps"]) == 271632
+    size = np.bincount(T["canonical"])[T["reps"]]
+    k = popcount(T["reps"])
+    assert [int(size[k == j].sum()) for j in range(22)] == [comb(21, j) for j in range(22)]
+    b = np.random.default_rng(0).integers(0, 1 << 21, 50).astype(np.uint32)
+    assert np.array_equal(canonical(perms, b), T["canonical"][b])
+
+
+def test_value_is_constant_on_orbits_and_monotone(setup):
+    ms, _, perms, _ = setup
+    S = SubsetSolver(ms, i3322())
+    b = np.array([0b000001000011000110011], dtype=np.uint32)
+    images = np.unique([apply_action(p, b)[0] for p in perms])
+    assert len(images) > 1
+    r = S.solve(masks_from_bits(ms, images))
+    assert (r["lower"] <= r["upper"]).all()
+    assert r["lower"].max() <= r["upper"].min() and (r["upper"] - r["lower"]).max() < 1e-5
+    more = S.solve(masks_from_bits(ms, images[:1] | np.uint32(1 << 20)))
+    assert more["lower"][0] <= r["upper"][0]
+
+
+def test_named_levels(setup):
+    ms = setup[0]
+    r = SubsetSolver(ms, i3322()).solve(np.stack([level_mask(ms, x) for x in ("1", "1+AB", "2")]))
+    for v, lo, up in zip((0.375, 0.2514709, 0.2509397), r["lower"], r["upper"]):
+        assert lo - 1e-7 <= v <= up + 1e-7
+
+
+def test_transforms_against_brute_force():
+    N = 6
+    a = np.random.default_rng(1).standard_normal(1 << N)
+    s = np.arange(1 << N)
+    lo, up = superset_max(a, N), subset_min(a, N)
+    for S in s:
+        assert up[S] == a[(s & S) == s].min() and lo[S] == a[(s & S) == S].max()
+
+
+@pytest.mark.skipif(not TABLE.exists(), reason="certified lattice table not present")
+def test_stored_table(setup):
+    """The recorded lattice: consistent, and a random sample re-solves to the same values."""
+    ms, _, _, T = setup
+    with np.load(TABLE) as z:
+        d = {k: z[k] for k in z.files}
+    lo, up = full_table(d, T["canonical"], 21)
+    rows = best_per_k(lo, up, T["canonical"], 21)
+    # k = 8 reaches the 1+AB value, not the level-2 value, which needs k = 16
+    assert abs(rows[8]["upper"] - 0.2514709) < 1e-6 and rows[8]["lower"] > up[-1] + 5e-4
+    assert rows[15]["lower"] > up[-1] + 2e-5 and rows[16]["upper"] < lo[-1] + 1e-6
+    t = thresholds(rows, (lo[0], up[0]), (lo[-1], up[-1]))
+    assert t["0.05"] == {"k_star": 8, "proven_too_small": 7} == t["0.01"]
+    pick = np.random.default_rng(2).choice(len(d["bits"]), 40, replace=False)
+    r = SubsetSolver(ms, i3322()).solve(masks_from_bits(ms, d["bits"][pick]))
+    assert (r["lower"] <= d["upper"][pick]).all() and (d["lower"][pick] <= r["upper"]).all()

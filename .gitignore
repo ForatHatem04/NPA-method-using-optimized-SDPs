@@ -54,3 +54,5 @@ docs/paper/*.toc
 docs/paper/*.fls
 docs/paper/*.fdb_latexmk
 docs/paper/*.pdf
+
+results/pasc27/**/chunks/
