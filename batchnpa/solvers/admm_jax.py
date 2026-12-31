@@ -72,6 +72,31 @@ def adapt_points(check_every: int, growth: float, max_iter: int) -> np.ndarray:
     return np.array(pts or [-1], dtype=np.int32)
 
 
+def lift_state(small: MomentStructure, big: MomentStructure, res: ADMMResult, ids=None,
+               keep_rho: bool = False, rho0: float = 0.25) -> dict:
+    """Start state for ``big`` from a solution on ``small`` (words of small within big).
+
+    X = Z take every moment known at the small level and the strictly feasible Gamma0 for
+    the new ones; the dual matrix Y = scale rho U is padded with zeros, which keeps it dual
+    feasible: a zero row and column does not change <Y, X> or lambda_max(Y) > 0. So the
+    certified bound of the start state equals the small level's bound."""
+    from ..screen.geometry import interior_point
+    ids = np.arange(len(res.rho)) if ids is None else np.asarray(ids)
+    rows = np.array([big.words.index(w) for w in small.words])
+    g0 = np.zeros(big.G)
+    g0[big.cls.ravel()] = interior_point(big)[0].ravel()
+    first = np.unique(small.cls.ravel(), return_index=True)[1]          # one entry per group
+    to = big.cls[np.ix_(rows, rows)].ravel()[first]
+    y = np.tile(g0, (len(ids), 1))
+    y[:, to] = np.asarray(res.X, np.float64)[ids].reshape(len(ids), -1)[:, first]
+    y[:, big.fixed_mask] = big.fixed_vals[big.fixed_mask]
+    X = y[:, big.cls.ravel()].reshape(len(ids), big.n, big.n)
+    Y = np.zeros_like(X)
+    Y[np.ix_(np.arange(len(ids)), rows, rows)] = res.dual_matrix[ids]
+    return {"X": X, "Z": X.copy(), "Y": Y,
+            "rho": np.asarray(res.rho, np.float64)[ids] if keep_rho else np.full(len(ids), rho0)}
+
+
 class BatchedADMM:
     def __init__(self, ms: MomentStructure, settings: ADMMSettings | None = None,
                  dtype=jnp.float32, device=None, devices=None):
@@ -610,7 +635,7 @@ class BatchedADMM:
             return jax.device_put(x, NamedSharding(self._mesh, P()))
         return self._put(x)
 
-    def solve(self, C, offset=None, on_final=None, target=None, mask=None) -> ADMMResult:
+    def solve(self, C, offset=None, on_final=None, target=None, mask=None, init=None) -> ADMMResult:
         """Solve a batch. on_final(ids, Y, C_ids, offset_ids), if given, is called as soon
         as instances are final (converged, or out of iterations with no fallback left),
         with their FP64 dual matrices Y = scale * rho * U; see solve_certify.
@@ -621,7 +646,11 @@ class BatchedADMM:
         mask: optional (B, n) bool array: instance i solves the relaxation restricted to
         the rows S_i = {j : mask[i, j]} (builder.masks), all in this template. None keeps
         the unmasked kernels. With mask_average="inside" (default) X, Z and U are zero
-        outside S x S; certify with certify_batch(..., mask=mask)."""
+        outside S x S; certify with certify_batch(..., mask=mask).
+
+        init: optional start state {"X", "Z", "Y", "rho"} (B leading): matrices and the
+        *unscaled* dual matrix, e.g. from lift_state after a lower level. Iteration counts
+        start at 0, so the rho schedule restarts."""
         st = self.settings
         C_np = np.asarray(C, dtype=np.float64)
         B = C_np.shape[0]
@@ -640,6 +669,11 @@ class BatchedADMM:
         scale = objective_scale(C_np, st.scale_objective)
         Cs = (C_np / scale[:, None, None]).astype(self.dtype)
         compile_time = self.compile(B)
+        if init is not None:          # U = Y / (rho * scale) in this instance's scaling
+            rho = np.asarray(init["rho"], dtype=np.float64)
+            init = {"X": np.asarray(init["X"]), "Z": np.asarray(init["Z"]),
+                    "U": np.asarray(init["Y"], np.float64) / (rho * scale)[:, None, None],
+                    "rho": rho, "iters": np.zeros(B, np.int32)}
 
         def emit(ids_global, out, local_ids):
             if on_final is None or len(ids_global) == 0:
@@ -685,7 +719,7 @@ class BatchedADMM:
         t0 = time.perf_counter()
         self._extra_compile_s = 0.0
         try:
-            out = self._run_repacking(Cs, None, hook_main, mask=mask)
+            out = self._run_repacking(Cs, init, hook_main, mask=mask)
             conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
             evicted = np.zeros(B, bool)
             rescue_s, rescue_failed = 0.0, 0
@@ -795,7 +829,8 @@ class BatchedADMM:
             return stop & np.isfinite(bound)
         return check
 
-    def solve_certify(self, C, offset=None, workers: int | None = None, target=None, mask=None):
+    def solve_certify(self, C, offset=None, workers: int | None = None, target=None, mask=None,
+                      init=None):
         """Solve and certify with overlap: final instances are certified on CPU threads
         while the device keeps solving the rest (pipelining).
 
@@ -822,7 +857,7 @@ class BatchedADMM:
 
         t0 = time.perf_counter()
         res = self.solve(C, offset, on_final=lambda *a: futures.append(pool.submit(job, *a)),
-                         target=target, mask=mask)
+                         target=target, mask=mask, init=init)
         t1 = time.perf_counter()
         for f in futures:
             f.result()

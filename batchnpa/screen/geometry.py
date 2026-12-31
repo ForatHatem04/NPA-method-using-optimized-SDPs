@@ -290,7 +290,12 @@ def interior_point(ms: MomentStructure, n_quantum: int = 16, seed: int = 12345):
     PSD and keeps the equality groups). Deterministic strategies alone are singular at
     level 2 (A_0 A_1 and A_1 A_0 take equal classical values). The average is then
     projected onto the affine constraints (group means), so Gamma0 satisfies them
-    exactly as stored; its PSD-ness is then *proved* by the Cholesky test (mu > 0)."""
+    exactly as stored; its PSD-ness is then *proved* by the Cholesky test (mu > 0).
+
+    From level 3 on qubits are not enough: 2 x 2 matrices satisfy polynomial identities
+    (A_0 A_1 A_2 - A_2 A_1 A_0 is a multiple of the identity, the same one for every cyclic
+    order), so degree-3 words are linearly dependent in every qubit strategy. If the qubit
+    average is singular, strategies of dimension 3 and then 4 are used instead."""
     from .rigor import lam_min_lower
     sc = ms.scenario
     ia, ib = sc.inputs_a, sc.inputs_b
@@ -300,13 +305,19 @@ def interior_point(ms: MomentStructure, n_quantum: int = 16, seed: int = 12345):
             V.append([_classical_word_value(w, fa, fb) for w in ms.words])
     V = np.array(V)
     M = (V.T @ V) / V.shape[0]
-    rng = np.random.default_rng(seed)
-    if n_quantum:
-        Q = sum(_quantum_moment_matrix(ms, rng) for _ in range(n_quantum)) / n_quantum
-        M = 0.5 * M + 0.5 * Q
-    G0 = _affine_project(ms, M)
-    mu = float(lam_min_lower(G0[None])[0])
-    if not mu > 0:
+    for d in ((2, 3, 4) if n_quantum else (2,)):
+        G0 = M
+        if n_quantum:
+            rng = np.random.default_rng(seed)
+            # one strategy has rank <= 2 d^2 (real parts); use enough of them to span the rows
+            count = max(n_quantum, -(-2 * ms.n // (2 * d * d)))
+            Q = sum(_quantum_moment_matrix(ms, rng, d) for _ in range(count)) / count
+            G0 = 0.5 * M + 0.5 * Q
+        G0 = _affine_project(ms, G0)
+        mu = float(lam_min_lower(G0[None])[0])
+        if mu > 1e-10:
+            break
+    else:
         raise RuntimeError(f"Gamma0 is not strictly feasible (mu = {mu})")
     if not affine_feasible(ms, G0[None])[0]:
         raise RuntimeError("Gamma0 violates an equality group")

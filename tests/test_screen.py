@@ -166,3 +166,10 @@ def test_cascade_reaches_the_full_lp():
         ref = _rigorous_U(c, Ck, bk, _lp_alpha(c, Ck, bk, "highs-ds"))
         a, rows = _dual_simplex_cascade(c, Ck, bk, [16, 64, 400])
         assert rows == 400 and abs(_rigorous_U(c, Ck, bk, a) - ref) < 1e-8 * (1 + abs(ref))
+
+
+def test_interior_point_beyond_qubit_identities():
+    """Level 3 needs strategies of dimension > 2 for a strictly feasible Gamma0."""
+    ms = build_moment_structure(I3322_SCENARIO, "3")
+    G0, mu = g.interior_point(ms)
+    assert ms.n == 88 and mu > 1e-6 and g.affine_feasible(ms, G0[None])[0]

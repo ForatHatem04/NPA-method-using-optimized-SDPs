@@ -110,3 +110,22 @@ def test_mask_argument_is_checked(l2, cg):
     m[2, 1] = m[2, 7:] = False                     # drops <A_0 B_y>'s only entries
     with pytest.raises(ValueError):
         s.solve(C, off, mask=m)
+
+
+def test_lifted_state_keeps_the_certificate_and_saves_iterations(l2, cg):
+    from batchnpa.solvers.admm_jax import lift_state
+    small = build_moment_structure(SC, "1+AB")
+    Cs, off = objective_matrices(small, cg)
+    Cb, _ = objective_matrices(l2, cg)
+    st = ADMMSettings(tol=1e-7, fallback_after=None, max_iter=30000)
+    r = BatchedADMM(small, st, dtype=jnp.float64).solve(Cs, off)
+    low = certify_batch(small, Cs, off, r.dual_matrix)["bound"]
+    init = lift_state(small, l2, r, np.arange(3, 9))
+    up = certify_batch(l2, Cb[3:9], off[3:9], init["Y"])["bound"]
+    # n * max(0, lambda_max) grows with the matrix size, so equality holds up to that term
+    assert np.abs(up - low[3:9]).max() < 1e-5
+    big = BatchedADMM(l2, st, dtype=jnp.float64)
+    cold, c0, _ = big.solve_certify(Cb[3:9], off[3:9])
+    warm, c1, _ = big.solve_certify(Cb[3:9], off[3:9], init=init)
+    assert np.abs(c0["bound"] - c1["bound"]).max() < 1e-4
+    assert warm.iters.sum() < cold.iters.sum()

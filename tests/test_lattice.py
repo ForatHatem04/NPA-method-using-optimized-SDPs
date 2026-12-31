@@ -78,3 +78,27 @@ def test_stored_table(setup):
     pick = np.random.default_rng(2).choice(len(d["bits"]), 40, replace=False)
     r = SubsetSolver(ms, i3322()).solve(masks_from_bits(ms, d["bits"][pick]))
     assert (r["lower"] <= d["upper"][pick]).all() and (d["lower"][pick] <= r["upper"]).all()
+
+
+def test_saturation_in_exact_arithmetic(setup):
+    """Which optimal k-subset reaches the level-2 value, proven with fractions only: not
+    k = 8 (reported in arXiv:2607.14755) and not k = 15; k = 16 does, to 1e-7."""
+    from fractions import Fraction
+    from batchnpa.lattice.exact import lower_bound, positive_definite, upper_bound
+    from batchnpa.lattice.small_sdp import IPMSubsets
+    assert positive_definite([[Fraction(2), Fraction(1)], [Fraction(1), Fraction(1)]])
+    assert not positive_definite([[Fraction(1), Fraction(1)], [Fraction(1), Fraction(1)]])
+    ms = setup[0]
+    cg = i3322()
+    # the certified best subsets of size 8, 15, 16 (results/pasc27/lattice), and level 2
+    M = masks_from_bits(ms, [0b11111111, 0b10101110101011111111, 0b110101110101011111111, (1 << 21) - 1])
+    assert M.sum(1).tolist() == [15, 22, 23, 28]
+    s = IPMSubsets(ms, cg, 1e-9)
+    r = s.solve(M)
+    y = (1 - 1e-8) * r["y"] + 1e-8 * s.ipm.g0            # a little of Gamma0: strictly inside
+    lo = [lower_bound(ms, cg, y[k], np.flatnonzero(M[k])) for k in range(4)]
+    up = [upper_bound(ms, cg, r["Y"][k]) for k in range(4)]
+    assert all(a <= b for a, b in zip(lo, up))
+    assert lo[0] - up[3] > Fraction(5, 10 ** 4)
+    assert lo[1] - up[3] > Fraction(2, 10 ** 5)
+    assert up[2] - lo[3] < Fraction(1, 10 ** 6)
