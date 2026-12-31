@@ -792,6 +792,15 @@ story from raw throughput to three methods, each certified:
   (4,4,2,2) inequalities from the list they use~\cite{cruzeiro2019} (the
   $I_{3422}$ liftings), their code and ours agree at NPA1 and NPA2 to
   $3\times10^{-9}$.
+
+  \emph{Certified lattice (timing benchmark).} The stabilizer of I3322 (order~8)
+  leaves 271{,}632 orbits of the $2^{21}$ subsets; each was solved (MOSEK, tolerance
+  $10^{-9}$, 6 single-threaded processes) and certified, in 10{,}654~s: 39~ms per
+  certified orbit bound, of which certification is 0.9\,\%. All bounds are finite;
+  certified bound minus solver value has median $8.3\times10^{-9}$ (max
+  $2.3\times10^{-7}$). The best subset reaches the 1+AB value ($0.2514709$) at
+  $k=8$ and the level-2 value only at $k=16$, whereas~\cite{flora2026} report that
+  the optimum reaches their NPA2 value at $k=8$.
 \item \textbf{Two-sided certified census.} Walls (outer) and explicit quantum
   strategies from a batched see-saw (inner), both reused across instances, with
   the box residual of the transfer LP replaced by the no-signalling polytope and

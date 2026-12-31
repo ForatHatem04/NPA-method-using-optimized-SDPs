@@ -883,6 +883,57 @@ study (40 candidates, 171 inequalities) has no ground truth. They report NPA2 = 
 for I3322 (correlator form) against our L2 = 0.2509398: conventions to reconcile. Waiting for
 a decision on the Phase 4 target (see `docs/PLAN_PASC27.md`).
 
+### 2026-12-31 · Phase 4(i): certified I3322 lattice (timing benchmark) · `c8ca84d`
+
+`batchnpa/bench/lattice.py`: the stabilizer of I3322 in the relabelling group has order 8
+(input permutations × party swap × outcome flips, checked exactly on CG vectors; flips act
+trivially on subsets because level 1 is always present). It permutes the 21 candidate
+words faithfully, giving **271,632 orbits** of the 2^21 subsets (enumerated in 1.6 s).
+Every representative is solved on its restricted structure (MOSEK, tol 1e-9, one thread,
+6 processes) and certified with `certify_batch` on Y = −S. Symmetric images agree to
+≤ 1e-8 (test).
+
+- **All 271,632 bounds finite and certified**; certified bound − MOSEK value: median
+  8.3e-9, max 2.3e-7.
+- **Wall 10,654 s (2.96 h)**: 39 ms per certified orbit bound, 5.1 ms per subset of the
+  full lattice; solver time 56,262 s (summed over processes), certification 499 s (0.9 %).
+- Chunk 49 was recomputed: the machine was suspended for ~17 h during it (six in-flight
+  solves each "took" 61,800 s), which polluted only its wall time.
+
+Best certified bound per budget k (min over subsets of size k):
+
+| k | orbits | subsets | best bound |
+|---|---|---|---|
+| 0 | 1 | 1 | 0.3750000 |
+| 1 | 6 | 21 | 0.3750000 |
+| 2 | 41 | 210 | 0.3711088 |
+| 3 | 209 | 1330 | 0.3702302 |
+| 4 | 860 | 5985 | 0.3523170 |
+| 5 | 2771 | 20349 | 0.3321068 |
+| 6 | 7196 | 54264 | 0.3162741 |
+| 7 | 15180 | 116280 | 0.2948179 |
+| 8 | 26344 | 203490 | 0.2514709 |
+| 9 | 37866 | 293930 | 0.2514709 |
+| 10 | 45342 | 352716 | 0.2514699 |
+| 11 | 45342 | 352716 | 0.2513542 |
+| 12 | 37866 | 293930 | 0.2509804 |
+| 13 | 26344 | 203490 | 0.2509804 |
+| 14 | 15180 | 116280 | 0.2509606 |
+| 15 | 7196 | 54264 | 0.2509606 |
+| 16 | 2771 | 20349 | 0.2509398 |
+| 17 | 860 | 5985 | 0.2509397 |
+| 18 | 209 | 1330 | 0.2509397 |
+| 19 | 41 | 210 | 0.2509397 |
+| 20 | 6 | 21 | 0.2509397 |
+| 21 | 1 | 1 | 0.2509398 |
+
+The optimum reaches the 1+AB value (0.2514709) at k = 8 and the L2 value (0.2509397) only
+at k = 16. **This conflicts with Flora et al.**, whose Fig. 1 says the brute-force optimum
+"reaches the NPA2 bound already at k=8"; their NPA2 value 0.25102173 lies between our
+k = 11 (0.2513542) and k = 12 (0.2509804) optima, so with their stated value no subset of
+ours matches either. Branch and bound at k = 3 (separate check) returned 0.3702302, equal
+to the lattice optimum.
+
 ### 2026-12-31 · Flora et al. cross-check: their code run in isolation
 
 Time-boxed (2 h) per the user. Their repository (commit 5258006) was cloned into an empty
