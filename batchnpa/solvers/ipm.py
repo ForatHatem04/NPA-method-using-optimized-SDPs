@@ -155,17 +155,27 @@ def _max_step(Pinv, D):
     return np.where(lam < 0, -1.0 / np.minimum(lam, -1e-300), np.inf)
 
 
+def centering_rule(a):
+    """(exponent of the centering parameter, fraction of the step to the boundary) from the
+    affine step length a: the adaptive rule of SDPT3 (Toh, Todd, Tutuncu 1999). A short affine
+    step means the iterate is badly centred, so it centres more and stays off the boundary.
+    With a fixed fraction 0.98, about 2 % of the I3322 row sets lost centrality and crawled."""
+    return np.maximum(1.0, 3.0 * a ** 2), 0.9 + 0.09 * a
+
+
 class BatchedIPM:
     def __init__(self, ms: MomentStructure, tol: float = 1e-8, max_iter: int = 40,
-                 step: float = 0.98, patience: int = 3):
+                 patience: int = 3):
         """tol: relative duality gap plus dual residual. An instance also stops when its gap
         has not improved for ``patience`` iterations; the best iterate is returned."""
         from ..screen.geometry import interior_point
-        self.ms, self.tol, self.max_iter, self.step = ms, tol, max_iter, step
+        self.ms, self.tol, self.max_iter = ms, tol, max_iter
         self.patience = patience
         self.G0, self.mu0 = interior_point(ms)
         self.g0 = np.zeros(ms.G)
         self.g0[ms.cls.ravel()] = self.G0.ravel()
+
+    rule = staticmethod(centering_rule)
 
     @staticmethod
     def block_size(s: int, m: int) -> int:
@@ -244,17 +254,17 @@ class BatchedIPM:
             # predictor
             dX = T.matrix(sol(wa))
             dZ = -Z - _sym(Xi @ dX @ Z)
-            ap = np.minimum(1.0, _max_step(Lxi, dX))[:, None, None]
-            ad = np.minimum(1.0, _max_step(Lzi, dZ))[:, None, None]
-            aff = ((X + ap * dX) * (Z + ad * dZ)).sum(axis=(1, 2)) / s
-            sm = mu * np.clip((np.maximum(aff, 0) / mu) ** 3, 1e-6, 1.0)
+            ap, ad = np.minimum(1.0, _max_step(Lxi, dX)), np.minimum(1.0, _max_step(Lzi, dZ))
+            aff = ((X + ap[:, None, None] * dX) * (Z + ad[:, None, None] * dZ)).sum(axis=(1, 2)) / s
+            power, step = self.rule(np.minimum(ap, ad))
+            sm = mu * np.clip((np.maximum(aff, 0) / mu) ** power, 1e-6, 1.0)
             # corrector
             H = _sym(Xi @ dX @ dZ)
             dy = sol(wa + sm[:, None] * T.total(Xi) - T.total(H))
             dX = T.matrix(dy)
             dZ = sm[:, None, None] * Xi - Z - _sym(Xi @ dX @ Z) - H
-            ap = np.minimum(1.0, self.step * _max_step(Lxi, dX))
-            ad = np.minimum(1.0, self.step * _max_step(Lzi, dZ))
+            ap = np.minimum(1.0, step * _max_step(Lxi, dX))
+            ad = np.minimum(1.0, step * _max_step(Lzi, dZ))
             y = y + ap[:, None] * dy
             Z = _sym(Z + ad[:, None, None] * dZ)
         y_all[g[P.pos[0]], P.pos[1]] = by[P.pos[0], P.slot]

@@ -22,7 +22,7 @@ from ..certify.bounds import group_sums
 from .ipm import IPMResult
 
 
-def _build(ms: MomentStructure, tol: float, max_iter: int, step: float, patience: int):
+def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int):
     import jax
     import jax.numpy as jnp
     from jax.scipy.linalg import solve_triangular
@@ -95,10 +95,11 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, step: float, patience
             mu = XZ / size
             dX = cut(matrix(sol(w)))
             dZ = -Z - sym(Xi @ dX @ Z)
-            ap = jnp.minimum(1.0, max_step(Lxi, dX))[:, None, None]
-            ad = jnp.minimum(1.0, max_step(Lzi, dZ))[:, None, None]
-            aff = ((X + ap * dX) * (Z + ad * dZ)).sum(axis=(1, 2)) / size
-            sm = mu * jnp.clip((jnp.maximum(aff, 0) / mu) ** 3, 1e-6, 1.0)
+            ap, ad = jnp.minimum(1.0, max_step(Lxi, dX)), jnp.minimum(1.0, max_step(Lzi, dZ))
+            aff = ((X + ap[:, None, None] * dX) * (Z + ad[:, None, None] * dZ)).sum(axis=(1, 2)) / size
+            a = jnp.minimum(ap, ad)                         # solvers.ipm.centering_rule
+            power, step = jnp.maximum(1.0, 3.0 * a ** 2), 0.9 + 0.09 * a
+            sm = mu * jnp.clip((jnp.maximum(aff, 0) / mu) ** power, 1e-6, 1.0)
             H = sym(Xi @ dX @ dZ)
             dy = sol(w + sm[:, None] * total(Xi) - total(H))
             dX = cut(matrix(dy))
@@ -121,7 +122,7 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, step: float, patience
 class BatchedIPMJax:
     """Same interface as solvers.ipm.BatchedIPM.solve. Needs jax_enable_x64."""
 
-    def __init__(self, ms: MomentStructure, tol: float = 1e-8, max_iter: int = 40, step: float = 0.98,
+    def __init__(self, ms: MomentStructure, tol: float = 1e-8, max_iter: int = 40,
                  patience: int = 3, batch: int | None = None, device=None):
         """batch: instances per device call (default: as many as keep V within 2 GB)."""
         import jax
@@ -133,7 +134,7 @@ class BatchedIPMJax:
         self.G0, self.mu0 = interior_point(ms)
         self.g0 = np.zeros(ms.G)
         self.g0[ms.cls.ravel()] = self.G0.ravel()
-        self._run, self.free = _build(ms, tol, max_iter, step, patience)
+        self._run, self.free = _build(ms, tol, max_iter, patience)
         self.batch = batch or max(1, min(4096, int(2e9 // (8 * len(self.free) * ms.n ** 2))))
 
     def solve(self, C: np.ndarray, offset=None, mask: np.ndarray | None = None) -> IPMResult:

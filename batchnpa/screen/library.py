@@ -622,6 +622,50 @@ def _bounds(lib, d0, d, err, thr, cuts, pts, Ks, pre, pre_points, lp):
     return up, lo, ncut
 
 
+def _settle_rows(lib, d0, d, err, lower0, eps, cuts, pts, Ks, lp):
+    B = len(d)
+    up, lo, ncut = np.empty(B), np.asarray(lower0, float).copy(), np.zeros(B, int)
+    pick = lambda r, k: None if r is None else tuple(x[k] for x in r)
+    for k in range(B):
+        l = lib.lower(d[k], cand=pick(pts, k)) if pts is not None else -np.inf
+        if np.isfinite(l):
+            lo[k] = max(lo[k], safe_sum_down(np.array(d0[k]), np.array(l), -np.array(err[k])))
+        target = lo[k] + eps[k] - d0[k] - err[k] - 1e-12 * (abs(lo[k]) + abs(d0[k]) + err[k])
+        none = (np.zeros(0, int), np.zeros(0, int), np.zeros(0))
+        u, ncut[k] = lib.upper(d[k], Ks, 0, target, none if cuts is None else pick(cuts, k), lp)
+        up[k] = safe_sum_up(np.array(d0[k]), np.array(u), np.array(err[k]))
+    return up, lo, ncut
+
+
+def settle(lib: Library, cg: np.ndarray, lower0: np.ndarray, eps: np.ndarray, Ks=(64, 256, 1024),
+           lp: str = "dsimplex", pool=None) -> dict:
+    """Two-sided screening: proven (lower, upper) on the value of each instance from the
+    library alone; an instance is settled when upper - lower <= eps. lower0: a proven lower
+    bound known beforehand (e.g. the local bound). If every point in the library is a point of
+    the quantum set, the interval holds for the quantum value itself, otherwise for the level
+    of the points. Needs the orbit index (lib.tau set)."""
+    import time
+    t0 = time.perf_counter()
+    cg = np.atleast_2d(cg)
+    d0, d, err = cg_to_corr(lib.sc, cg)
+    d = lib.canonical(d)
+    cuts = lib.cut_index.query(d / (np.linalg.norm(d, axis=1, keepdims=True) + 1e-300), max(Ks))
+    pts = lib.point_index.query(d, 8)
+    t1 = time.perf_counter()
+    B = len(cg)
+    if pool is None or B < 2:
+        up, lo, ncut = _settle_rows(lib, d0, d, err, lower0, eps, cuts, pts, Ks, lp)
+    else:
+        lite = lib.lite()
+        sub = lambda r, s: None if r is None else tuple(x[s] for x in r)
+        futs = [pool.submit(_settle_rows, lite, d0[s], d[s], err[s], lower0[s], eps[s], sub(cuts, s),
+                            sub(pts, s), Ks, lp)
+                for s in np.array_split(np.arange(B), min(B, getattr(pool, "_max_workers", 4)))]
+        up, lo, ncut = (np.concatenate(x) for x in zip(*(f.result() for f in futs)))
+    return {"upper": up, "lower": lo, "settled": up - lo <= eps, "cuts": ncut,
+            "rank_s": t1 - t0, "bounds_s": time.perf_counter() - t1}
+
+
 def screen(lib: Library, cg: np.ndarray, L: np.ndarray, Lmin: np.ndarray,
            delta_rel: float = 1e-4, Ks=(64, 256, 1024), pre: int = 256, pre_points: int = 64,
            rank_on_device: bool | None = None, lp: str = "dsimplex", pool=None):

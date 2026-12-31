@@ -73,6 +73,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", type=Path, default=Path("results/pasc27/validation"))
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--solver", default="ipm", choices=["admm", "ipm", "ipm-jax"],
+                   help="admm: one masked batch over --workers CPU devices; ipm: packed blocks on "
+                        "one thread; ipm-jax: one masked batch of the full template, one device")
     p.add_argument("--tol", type=float, default=1e-8)
     p.add_argument("--max-iter", type=int, default=20000)
     p.add_argument("--n", type=int, default=1000)
@@ -95,27 +98,40 @@ def main(argv=None):
     masks = masks_from_bits(ms, bits)
     lo, up, t_ref = reference(cgs, expr, masks, args.workers)
     C, off = objective_matrices(ms, cgs[expr])
-    st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, slots=args.slots, fallback_after=None,
-                      mask_average=args.average)
-    solver = BatchedADMM(ms, st, dtype=getattr(jnp, args.dtype), devices=batch_devices("all"))
-    solver._masked = True
-    solver.warmup(len(expr))
-    res, cert, tm = solver.solve_certify(C, off, mask=masks)
+    if args.solver == "admm":
+        st = ADMMSettings(tol=args.tol, max_iter=args.max_iter, slots=args.slots, fallback_after=None,
+                          mask_average=args.average)
+        solver = BatchedADMM(ms, st, dtype=getattr(jnp, args.dtype), devices=batch_devices("all"))
+        solver._masked = True
+        solver.warmup(len(expr))
+        res, cert, tm = solver.solve_certify(C, off, mask=masks)
+        total = tm["total_s"]
+    else:
+        from ..certify import certify_batch
+        from ..solvers.ipm import BatchedIPM
+        from ..solvers.ipm_jax import BatchedIPMJax
+        solver = (BatchedIPM if args.solver == "ipm" else BatchedIPMJax)(ms, args.tol)
+        if args.solver == "ipm-jax":
+            solver.solve(C, off, masks)                             # compile
+        t0 = time.perf_counter()
+        res = solver.solve(C, off, masks)
+        cert = certify_batch(ms, C, off, res.Y, mask=masks, workers=1)
+        total = time.perf_counter() - t0
     U = cert["bound"]
     # the true value lies in [lo, up]: a certificate below lo would be a proven contradiction
     err = np.maximum(np.maximum(U - up, lo - U), 0) + (up - lo)     # worst case over [lo, up]
-    s = {"instances": len(expr), "settings": {k_: str(v) for k_, v in vars(args).items()},
+    s = {"instances": len(expr), "settings": {k_: str(v) for k_, v in vars(args).items() if k_ != "out"},
          "valid_fraction": float((U >= lo).mean()), "error_median": float(np.median(err)),
          "error_p99": float(np.percentile(err, 99)), "error_max": float(err.max()),
          "reference_width_max": float((up - lo).max()), "converged": float(res.converged.mean()),
          "iters_median": float(np.median(res.iters)), "iters_max": int(res.iters.max()),
-         "masked_batch_s": tm["total_s"], "masked_bounds_per_s": len(expr) / tm["total_s"],
+         "masked_batch_s": total, "masked_bounds_per_s": len(expr) / total,
          "reference_s": t_ref, "reference_bounds_per_s": len(expr) / t_ref}
     s["gate_passed"] = bool(s["valid_fraction"] == 1.0 and s["error_median"] < 1e-6)
     print(json.dumps(s, indent=1))
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "summary.json").write_text(json.dumps(s, indent=1) + "\n")
-    with open(args.out / "instances.csv", "w", newline="") as f:
+    (args.out / f"summary_{args.solver}.json").write_text(json.dumps(s, indent=1) + "\n")
+    with open(args.out / f"instances_{args.solver}.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["expression", "bits", "k", "batch_upper", "ref_lower", "ref_upper", "error",
                     "iters", "converged"])

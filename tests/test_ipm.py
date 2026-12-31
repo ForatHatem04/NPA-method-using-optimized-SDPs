@@ -49,6 +49,13 @@ def test_masks_match_the_standalone_level():
     assert (lo[1::3] <= u2[1::3]).all() and (l2[1::3] <= up[1::3]).all()
 
 
+def test_badly_centred_instance_converges():
+    """This row set lost centrality with a fixed 0.98 step and ended 1.7e-4 wide."""
+    ms = build_moment_structure(I3322_SCENARIO, "2")
+    lo, up, r = intervals(ms, i3322(), 1e-10, masks_from_bits(ms, [2072575]))
+    assert up[0] - lo[0] < 1e-6 and r.iters[0] < 25
+
+
 def test_blocks_of_different_moment_counts():
     """Row sets of equal size with different numbers of moments share one block."""
     ms = build_moment_structure(I3322_SCENARIO, "2")
