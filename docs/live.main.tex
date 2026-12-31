@@ -801,6 +801,14 @@ story from raw throughput to three methods, each certified:
   $2.3\times10^{-7}$). The best subset reaches the 1+AB value ($0.2514709$) at
   $k=8$ and the level-2 value only at $k=16$, whereas~\cite{flora2026} report that
   the optimum reaches their NPA2 value at $k=8$.
+
+  \emph{In-place escalation (negative result).} Moving undecided instances from
+  1+AB to level~2 inside one level-2-shaped batch by flipping mask bits, keeping
+  their iterate, was slower than the staged pipeline on the 4096-instance census
+  (407~s vs 314~s; 744~s when $\rho$ is kept) and settled 20 fewer instances: in
+  FP32 the masked 1+AB solve certifies looser bounds than the native 16-row solve
+  of the same relaxation (median $1.2\times10^{-5}$ of the local range), so 2.2$\times$
+  more instances reach level~2. The staged pipeline remains the default.
 \item \textbf{Two-sided certified census.} Walls (outer) and explicit quantum
   strategies from a batched see-saw (inner), both reused across instances, with
   the box residual of the transfer LP replaced by the no-signalling polytope and

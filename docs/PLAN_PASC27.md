@@ -200,7 +200,7 @@ cores, same instances and tolerance; instances/s vs n; a regime map, not a speed
 - [x] Masked solver + tests (Phase 2, e42091b)
 - [x] results/pasc27/validation/ CSV and plot (Phase 3, run 99b5aae8385b; gate: see HISTORY)
 - [ ] results/pasc27/lattice/ data, best-subset table, convergence curve (Phase 4)
-- [ ] Escalation comparison (Phase 5)
+- [x] Escalation comparison (Phase 5): negative, staged stays default
 - [ ] See-saw, inner-point GEMM, NS + Tsirelson transfer LP + tests (Phase 6)
 - [ ] Atlas tables and scaling curve (Phase 7)
 - [ ] Precision ladder results (Phase 8)

@@ -883,6 +883,35 @@ study (40 candidates, 171 inequalities) has no ground truth. They report NPA2 = 
 for I3322 (correlator form) against our L2 = 0.2509398: conventions to reconcile. Waiting for
 a decision on the Phase 4 target (see `docs/PLAN_PASC27.md`).
 
+### 2026-12-31 · Phase 5: in-place escalation is slower and settles less · `2cd5fa7` (runs on `c2a115b`)
+
+`--escalate inplace`: the 1+AB stage runs as a mask on the 28-row L2 template; its
+undecided instances flip to the full mask and keep their iterate (new X/Z entries from the
+equality groups or Gamma0 = I, new U = 0; rho reset with the dual kept, or kept). Census
+3322, mixed λ = 0.5, N = 4096, levels 1, 1+AB, 2, 8 CPU devices, MOSEK polish, no walls.
+
+| Run (logged id) | Wall | L1+AB settled / ran | L2 ran (settled) | L1+AB iters | L2 iters | Polish ran | Candidates |
+|---|---|---|---|---|---|---|---|
+| staged (`c299e3413d8b`) | **314 s** | 2439 / 2878 | 439 (91) | 3.02 M | 1.27 M | 245 | **5.42 %** |
+| inplace, rho reset (`f30191f80e75`) | 407 s | 1914 / 2878 | 964 (296) | 4.22 M | 2.17 M | 546 | 5.91 % |
+| inplace, rho kept (`853415a73113`) | 744 s | 1914 / 2878 | 964 (290) | 4.22 M | 2.17 M | 551 | 5.93 % |
+
+- **Labels are not identical**: 20 instances settled by the staged run stay undecided
+  in place (none the other way). No wrong labels: every settled instance carries a
+  rigorous certificate in both runs; the in-place run simply decides less.
+- Cause: the masked 1+AB solve (FP32, poly-single projection) gives looser certified
+  bounds than the native 16-row solve of the same relaxation: (masked − native)/range
+  median 1.2e-5, p90 1.3e-4 (above delta_rel = 1e-4), and needs more iterations (median
+  800 vs 550). 525 fewer instances settle at 1+AB, so L2 and polish run on 2.2× more.
+- The warm start itself helps little: L2 iterations per instance 2253 (in place) vs 2891
+  (staged, cold), but on 2.2× the instances. Keeping rho is worse than resetting (744 s).
+- In the FP64 eigh unit test (8 instances) warm L2 needed 19,250 iterations vs 19,300 cold.
+- **Decision: staged stays the default.** Open question (not pursued): why masked FP32
+  duals are looser than native ones on the same relaxation (Phase 2 validated masked
+  FP64 eigh duals only).
+- The staged run is also the clean-commit rerun of the IPM-polish census without walls
+  (5.42 % candidates as before; 314 s on 8 CPU devices vs 425 s on 6 in the dirty run).
+
 ### 2026-12-31 · Phase 4(i): certified I3322 lattice (timing benchmark) · `c8ca84d`
 
 `batchnpa/bench/lattice.py`: the stabilizer of I3322 in the relabelling group has order 8
