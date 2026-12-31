@@ -26,12 +26,7 @@ from ..builder.moment import MomentStructure
 from ..builder.objectives import cg_words
 from ..builder.operators import Scenario
 
-U = 2.0 ** -53          # FP64 unit roundoff
-
-
-def gamma(k: int) -> float:
-    """gamma_k = k u / (1 - k u): the standard bound for a length-k dot product."""
-    return k * U / (1 - k * U)
+from ..certify.verified import U, gamma  # noqa: E402,F401  (re-exported)
 
 
 def _check_binary(sc: Scenario):
@@ -92,6 +87,47 @@ def deterministic_corr(sc: Scenario) -> np.ndarray:
             a_, b_ = np.array(a), np.array(b)
             pts.append(np.concatenate([a_, b_, np.outer(a_, b_).ravel()]))
     return np.array(pts)
+
+
+def static_walls(sc: Scenario, ns: bool = True):
+    r"""Inequalities N y <= h that hold on every Q_k, without solving any SDP.
+
+    Tsirelson cuts (72 for 3322), valid at every level k >= 1: for two settings of each
+    party, |s_00 E_00 + s_01 E_01 + s_10 E_10 + s_11 E_11| <= 2 sqrt(2) for signs with
+    product -1. Level-1 proof: with unit vectors a_x, b_y (rows A_x, B_y of a PSD matrix with
+    unit diagonal in observable form) and signs moved into the vectors,
+    a_0.(b_0 + b_1) + a_1.(b_0 - b_1) <= |b_0 + b_1| + |b_0 - b_1|
+    <= sqrt(2 (|b_0 + b_1|^2 + |b_0 - b_1|^2)) = 2 sqrt(2) (Tsirelson, 1980).
+
+    No-signalling rows (36), i.e. p(ab|xy) >= 0: (1 + a <A_x> + b <B_y> + ab <A_x B_y>)/4 >= 0.
+    They need the row A_x B_y, so they hold at every level containing 1+AB (each p(ab|xy) is
+    the squared norm of (projector a of A_x)(projector b of B_y)|psi>, a combination of the
+    rows 1, A_x, B_y, A_x B_y), but NOT at level 1: I3322 has 0.375 there and 0.3660 with
+    them. Use ns=False for level 1.
+
+    h is 1 (exact) and 2 sqrt(2) rounded up."""
+    _check_binary(sc)
+    ma, mb, m = sc.inputs_a, sc.inputs_b, dim(sc)
+    iAB = lambda x, y: ma + mb + x * mb + y
+    rows, h = [], []
+    if ns:
+        for x, y, a, b in product(range(ma), range(mb), (1.0, -1.0), (1.0, -1.0)):
+            r = np.zeros(m)
+            r[x], r[ma + y], r[iAB(x, y)] = -a, -b, -a * b
+            rows.append(r)
+            h.append(1.0)
+    tsirelson = float(np.nextafter(2 * np.sqrt(2.0), np.inf))
+    for x0 in range(ma):
+        for x1 in range(x0 + 1, ma):
+            for y0 in range(mb):
+                for y1 in range(y0 + 1, mb):
+                    for sg in product((1.0, -1.0), repeat=4):
+                        if np.prod(sg) < 0:
+                            r = np.zeros(m)
+                            r[[iAB(x0, y0), iAB(x0, y1), iAB(x1, y0), iAB(x1, y1)]] = sg
+                            rows.append(r)
+                            h.append(tsirelson)
+    return np.array(rows), np.array(h)
 
 
 # ---------------------------------------------------------------- moment extraction

@@ -130,3 +130,39 @@ def test_certify_batch_rigorous_option():
     rig = certify_batch(ms, C, off, res.dual_matrix, workers=1, rigorous=True)["bound"]
     assert np.isfinite(rig).all()
     assert (rig >= fast - 1e-9).all() and (rig - fast).max() < 1e-6
+
+
+def test_static_walls_hold_on_level_1AB_and_not_beyond():
+    """The no-signalling and Tsirelson rows: counts, validity on solved moment matrices and
+    strategies, and the CHSH value they give without any SDP."""
+    from batchnpa.builder import chsh, i3322
+    from batchnpa.solvers import ADMMSettings, admm_numpy
+    N, h = g.static_walls(I3322_SCENARIO)
+    assert N.shape == (36 + 72, 15) and len(np.unique(N, axis=0)) == 108
+    assert ((g.deterministic_corr(I3322_SCENARIO) @ N.T) <= h).all()
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    cg = np.concatenate([i3322()[None], correlator_marginal_batch(I3322_SCENARIO, 5, 1.0, seed_base=2)])
+    C, off = objective_matrices(ms, cg)
+    Z = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-7, check_every=10)).X
+    assert (g.corr_moments(ms, Z) @ N.T <= h + 1e-5).all()
+    # level 1 violates positivity, so ns=False there
+    ms1 = build_moment_structure(I3322_SCENARIO, "1")
+    C1, o1 = objective_matrices(ms1, cg[:1])
+    y1 = g.corr_moments(ms1, admm_numpy.solve(ms1, C1, o1, ADMMSettings(tol=1e-8, check_every=10)).X)
+    assert (y1 @ N.T - h).max() > 1e-2
+    d0, d, _ = g.cg_to_corr(CHSH_SCENARIO, chsh()[None])
+    lib = Library.empty(CHSH_SCENARIO)
+    u, cuts = lib.upper(d[0])
+    assert cuts == 0 and 2 * np.sqrt(2) <= u + d0[0] <= 2 * np.sqrt(2) + 1e-12
+
+
+def test_cascade_reaches_the_full_lp():
+    """Adding rows block by block ends at the optimum over all rows."""
+    from batchnpa.screen.library import _dual_simplex_cascade, _lp_alpha, _rigorous_U
+    rng = np.random.default_rng(8)
+    for _ in range(20):
+        c, Ck = rng.standard_normal(15), rng.standard_normal((400, 15))
+        bk = np.abs(Ck).sum(1) * rng.uniform(0.2, 1.0, 400)
+        ref = _rigorous_U(c, Ck, bk, _lp_alpha(c, Ck, bk, "highs-ds"))
+        a, rows = _dual_simplex_cascade(c, Ck, bk, [16, 64, 400])
+        assert rows == 400 and abs(_rigorous_U(c, Ck, bk, a) - ref) < 1e-8 * (1 + abs(ref))

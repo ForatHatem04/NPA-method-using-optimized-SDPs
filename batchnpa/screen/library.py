@@ -38,7 +38,7 @@ import numpy as np
 from ..builder.moment import MomentStructure
 from ..builder.operators import Scenario
 from .geometry import (affine_feasible, cg_to_corr, corr_moments, dim, gamma, interior_point,
-                       relabelling_group, U as UNIT)
+                       relabelling_group, static_walls, U as UNIT)
 from .rigor import lam_min_lower, round_down, round_up
 
 
@@ -246,16 +246,23 @@ class Library:
     tau: float | None = 0.3
     cut_index: _OrbitIndex = None
     point_index: _OrbitIndex = None
+    N: np.ndarray = None                            # static walls N y <= h (every transfer LP)
+    h: np.ndarray = None
 
     @classmethod
     def empty(cls, sc: Scenario, orbits: bool = True, seed: int = 7, tau: float | None = 0.3,
-              point_cap: int | None = 128):
+              point_cap: int | None = 128, static: str = "ns+tsirelson"):
+        """static: rows added to every transfer LP (geometry.static_walls): "ns+tsirelson" for
+        levels containing 1+AB, "tsirelson" for level 1, "none"."""
         m = dim(sc)
         P = relabelling_group(sc) if orbits else np.eye(m)[None]
         perm, sign = _signed_perms(P)
         r = np.random.default_rng(seed).standard_normal(m)
         z = np.zeros((0, m))
         lib = cls(sc, perm, sign, r, z, z, np.zeros(0), z, np.zeros(0), tau=tau)
+        if static not in ("ns+tsirelson", "tsirelson", "none"):
+            raise ValueError(f"unknown static walls {static!r}")
+        lib.N, lib.h = (z, np.zeros(0)) if static == "none" else static_walls(sc, static != "tsirelson")
         if tau is not None:
             # points: rule 2 needs only a few good images; their orbits are far more
             # symmetric (~700 images within tau=0.3 per point vs ~180 per cut), so cap them:
@@ -399,15 +406,22 @@ class Library:
             i, g, sc = cand
             keep = sc > 0
             Call, ball = self._apply(g[keep], self.C[i[keep]]), self.b[i[keep]]
+        n0 = len(self.h)
+        Call, ball = np.concatenate([self.N, Call]), np.concatenate([self.h, ball])
+        if lp == "dsimplex":                 # one solve: the cuts of the next step are only added
+            if len(ball) == 0:
+                return best, 0
+            alpha, rows = _dual_simplex_cascade(c, Call, ball, [n0 + K for K in Ks], target)
+            return min(best, _rigorous_U(c, Call, ball, alpha)), max(0, rows - n0)
         for K in Ks:
-            Ck, bk = Call[:K], ball[:K]
+            Ck, bk = Call[:n0 + K], ball[:n0 + K]
             if len(bk) == 0:
                 break
             alpha = _lp_alpha(c, Ck, bk, lp, target)
-            used = len(bk)
+            used = len(bk) - n0
             if alpha is not None:
                 best = min(best, _rigorous_U(c, Ck, bk, alpha))
-            if best <= target or K >= len(ball):
+            if best <= target or n0 + K >= len(ball):
                 break
         return best, used
 
@@ -455,6 +469,8 @@ def _rank_fn(p: int, k: int):
 
 def _rigorous_U(c, Ck, bk, alpha) -> float:
     """b^T alpha + ||c - Ck^T alpha||_1 for alpha >= 0, rounded up rigorously."""
+    use = alpha > 0                          # at most m rows for a vertex solution
+    Ck, bk, alpha = Ck[use], bk[use], alpha[use]
     r = c - Ck.T @ alpha
     kk = len(bk) + len(c) + 2
     Ec = 2 * gamma(kk) * (np.abs(bk) @ alpha + np.abs(r).sum() + np.abs(c).sum()
@@ -486,6 +502,11 @@ def _lp_alpha(c, Ck, bk, method: str = "dsimplex", target: float = -np.inf):
 
 
 def _dual_simplex_alpha(c, Ck, bk, target=-np.inf, tol=1e-10):
+    """_dual_simplex_cascade with all rows from the start."""
+    return _dual_simplex_cascade(c, Ck, bk, [len(bk)], target, tol)[0]
+
+
+def _dual_simplex_cascade(c, Ck, bk, Rs, target=-np.inf, tol=1e-10):
     """Dense dual simplex for max c.y s.t. Ck y <= bk, |y| <= 1, on an active set of
     m rows (cuts or box faces). The LPs are skinny (m ~ 15 columns, K <= ~1e3 rows),
     so a solver call to HiGHS/MOSEK is mostly overhead; this is ~10x faster.
@@ -495,22 +516,38 @@ def _dual_simplex_alpha(c, Ck, bk, target=-np.inf, tol=1e-10):
     lam >= 0, so every iterate's cut multipliers are a valid alpha, with
     U(alpha) <= b_W . lam (the box multipliers only overpay the l1 term). Stops at
     primal feasibility (optimal), when b_W . lam <= target (enough for rule 1), or at
-    an iteration cap (degenerate cycling): all three return a usable alpha."""
+    an iteration cap (degenerate cycling): all three return a usable alpha.
+
+    Rs: increasing row counts. Pricing sees the first Rs[0] rows until they are satisfied,
+    then the first Rs[1], and so on; the basis is kept, since adding rows leaves it dual
+    feasible. Returns (alpha, rows priced)."""
     K, m = Ck.shape
-    A = np.vstack([Ck, np.eye(m), -np.eye(m)])
-    b = np.concatenate([bk, np.ones(2 * m)])
-    nrm = np.linalg.norm(A, axis=1) + 1e-300
-    W = np.where(c >= 0, K + np.arange(m), K + m + np.arange(m))
-    Minv = np.linalg.inv(A[W])
+    A = np.vstack([np.eye(m), -np.eye(m), Ck])
+    b = np.concatenate([np.ones(2 * m), bk])
+    nrm = np.concatenate([np.ones(2 * m), np.sqrt(np.einsum("ij,ij->i", Ck, Ck)) + 1e-300])
+    An, bn = A / nrm[:, None], b / nrm
+    W = np.where(c >= 0, np.arange(m), m + np.arange(m))
+    Minv = np.diag(np.where(c >= 0, 1.0, -1.0))
     lam = np.abs(c).astype(float)
     stop = target - 1e-9 * (1 + abs(target)) if np.isfinite(target) else -np.inf
+    Rs = [min(R, K) for R in Rs]
+    j = 0
     for it in range(20 * m + K):
         if b[W] @ lam <= stop:
             break
         y = Minv @ b[W]
-        s = (b - A @ y) / nrm
+        R = 2 * m + Rs[j]
+        s = bn[:R] - An[:R] @ y
         r = int(np.argmin(s))
-        if s[r] >= -tol * (1 + abs(b[r]) / nrm[r]):
+        while s[r] >= -tol * (1 + abs(bn[r])) and j + 1 < len(Rs) and Rs[j] < K:
+            j += 1                           # satisfied: price the next block too
+            lo, R = R, 2 * m + Rs[j]
+            if R > lo:
+                s2 = bn[lo:R] - An[lo:R] @ y
+                r2 = int(np.argmin(s2))
+                s = np.concatenate([s, s2])
+                r = lo + r2 if s2[r2] < s[r] else r
+        if s[r] >= -tol * (1 + abs(bn[r])):
             break
         u = Minv.T @ A[r]
         pos = u > 1e-12
@@ -527,9 +564,9 @@ def _dual_simplex_alpha(c, Ck, bk, target=-np.inf, tol=1e-10):
             Minv = np.linalg.inv(A[W])
             lam = np.maximum(Minv.T @ c, 0.0)
     alpha = np.zeros(K)
-    cut = W < K
-    alpha[W[cut]] = lam[cut]
-    return alpha
+    cut = W >= 2 * m
+    alpha[W[cut] - 2 * m] = lam[cut]
+    return alpha, Rs[j]
 
 
 _MOSEK_ENV = None
