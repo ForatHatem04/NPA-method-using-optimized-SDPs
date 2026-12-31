@@ -32,7 +32,9 @@ htmlcov/
 .mypy_cache/
 build/
 dist/
-results/
+results/*
+!results/pasc27/
+*.ckpt.npz
 *.h5
 
 # Benchmark / run artifacts (docs/runs/*.jsonl are tracked on purpose)

@@ -1,0 +1,62 @@
+{
+ "what": "certificate time per instance and bound change; old = commit 636fabe (backward-error allowance), old_rigorous = its rigorous=True, new = verified (Rump) certificate",
+ "setup": "Apple M4, one thread, 512 random instances per row, FP32 ADMM stopped at 600 iterations, best of 5",
+ "rows": [
+  {
+   "n": 5,
+   "scenario": "chsh",
+   "level": "1",
+   "old_us": 1.0,
+   "old_rigorous_us": 6.0,
+   "new_us": 1.5,
+   "solve_us": 458,
+   "rel_new_minus_old": {
+    "median": -6.7e-14,
+    "max": -9.2e-15,
+    "min": -3e-13
+   }
+  },
+  {
+   "n": 7,
+   "scenario": "3322",
+   "level": "1",
+   "old_us": 1.7,
+   "old_rigorous_us": 7.3,
+   "new_us": 2.3,
+   "solve_us": 836,
+   "rel_new_minus_old": {
+    "median": -1.5e-13,
+    "max": -2.3e-14,
+    "min": -4.6e-13
+   }
+  },
+  {
+   "n": 16,
+   "scenario": "3322",
+   "level": "1+AB",
+   "old_us": 6.5,
+   "old_rigorous_us": 16.6,
+   "new_us": 8.3,
+   "solve_us": 5494,
+   "rel_new_minus_old": {
+    "median": -7.1e-13,
+    "max": -2.3e-13,
+    "min": -4e-12
+   }
+  },
+  {
+   "n": 28,
+   "scenario": "3322",
+   "level": "2",
+   "old_us": 18.1,
+   "old_rigorous_us": 38.1,
+   "new_us": 22.6,
+   "solve_us": 14979,
+   "rel_new_minus_old": {
+    "median": -2.8e-12,
+    "max": -8.3e-13,
+    "min": -1.3e-11
+   }
+  }
+ ]
+}
