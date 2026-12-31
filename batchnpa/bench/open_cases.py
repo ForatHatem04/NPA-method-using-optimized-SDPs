@@ -4,9 +4,9 @@
 
 For every ranked open instance: certified upper bounds at 1+AB+AAB+ABB (n = 52) and level 3
 (n = 88), and proven lower bounds from see-saw strategies in dimension 2, 3 and 4 with many
-restarts. Verdict: "closed" if the interval is within eps (the gap was a level-2 or a search
-artefact), "needs dimension > 2" if some higher-dimensional strategy provably beats a bound
-that qubits only approach, else "open".
+restarts. "closed": the interval is within delta of the range, so the quantum value is known.
+A positive gain of dimension 3 or 4 over qubits is a proven better strategy, but the qubit search is
+heuristic, so it only suggests that qubits are not enough.
 """
 from __future__ import annotations
 

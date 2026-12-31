@@ -40,6 +40,7 @@ from before the run log existed are marked *(not in log)*.
 |---|---|---|---|---|
 | laptop | Intel i7-10750H @ 2.60 GHz | 6 cores / 12 threads | none used (JAX CPU backend) | 15 GB RAM; development only |
 | colab/kaggle | varies | varies | T4 16 GB (Colab, Kaggle), P100 16 GB (Kaggle) | free tier; session limits |
+| m4 | Apple M4 | 4 performance + 6 efficiency cores | none used | 16 GB RAM, macOS; NumPy with Accelerate |
 | cluster | TBD | TBD | V100, A100 | access to be confirmed |
 | modal | varies | varies | T4, L4, A10G, A100, H100 | pay per second; cost metric |
 
@@ -771,6 +772,37 @@ Edits to `docs/paper/batchnpa_results.tex` only (no code change):
 - Build: `tectonic -X compile docs/paper/batchnpa_results.tex` (12 pages, no
   overfull boxes, no undefined references).
 
+### 2026-12-31 · Branch `shacker-combined`: proven intervals, interior point, lattice, atlas
+
+**Merged** `FT-maths-edge-FHM` (eaf5ff5) with `maths-edge-audit`, `feature-audit`, `shacker-recheck`,
+`shacker-hierarchy` and `shacker-fix`. The merge showed that the length-sorted word order had
+broken the nesting 1+AB in 2 (the docstring promised leading principal blocks). Two-party words now
+come first within a length, so named levels are leading blocks again and the stored exact
+certificates apply unchanged (with the other order they verify to 29.2 instead of 0.2509).
+
+**Built** (details and findings in [PASC27.md](PASC27.md))
+- `certify/verified.py`, `certify/inner.py`: verified lambda_max, proven lower bounds.
+- `solvers/ipm.py`, `solvers/ipm_jax.py`: batched interior point from a common strictly feasible start.
+- `builder/masks.py`, `solve(mask=...)`, `lift_state`: relaxations of different size in one batch.
+- `lattice/`: symmetry reduction, all 2^21 I3322 subsets, exact rational checks.
+- `screen/seesaw.py`, `screen.geometry.static_walls`, `screen.library.settle`.
+- `bench/`: `atlas`, `solvers`, `validate_masks`, `escalate`, `open_cases`, `figures`.
+
+**Fixed**
+- *Early stop lost its own proof.* An instance stopped because a certified bound met its target, but the
+  bound reported came from a state up to two chunks later. In a test batch 16 of 59 stopped instances
+  ended above their target. The best certificate seen is now kept (`BatchedADMM._cert_best`).
+- *Interior point lost centrality* on about 2 % of the I3322 row sets with a fixed 0.98 step (worst interval
+  3e-3); SDPT3's adaptive rule fixes it (2e-8).
+- *Gamma0 was singular at level 3*: qubit strategies satisfy polynomial identities. Strategies of
+  dimension 3 are used when qubits do not suffice.
+- SCS 3.4 stalls at 1e-7 on I3322 level 2; `hierarchy.solve_family` falls back to Clarabel, and the exact
+  bound decides whether the proposal is good enough.
+
+**Same machine, same 4096 instances** (lambda = 0.5, delta = 1e-4, Apple M4, 8 cores): ADMM census 92.8 s
+before and 82.3 s after the early-stop fix, 273 and 222 undecided; the atlas pipeline 3.1 s with quantum
+values certified. True count: 219 with an advantage, 3874 without, 3 open. So 51 of the 273 were wrong.
+
 ---
 
 ## Open issues
@@ -780,10 +812,7 @@ Edits to `docs/paper/batchnpa_results.tex` only (no code change):
 3. **The `gap` metric in `bench.run`** is measured against the ADMM primal,
    which can overshoot slightly and give a negative gap. Report bound − MOSEK
    instead.
-4. ~~λ_max error term~~: `certify_batch(..., rigorous=True)` runs Rump's
-   floating-point Cholesky test (Higham Thm 10.3); covered by a test but not yet
-   exposed in the benchmark CLI or used in any reported table. Tighten by
-   restoring the backward-error term on top of the Cholesky bound if needed.
+4. ~~λ_max error term~~: proven by default (`certify/verified.py`, 2026-12-31).
 5. ~~No GPU numbers yet~~: T4, L4 and A100 (FP64) done; V100, H100 and A100
    FP32/TF32 pending.
 6. **Census prerequisites:** local bound by enumerating deterministic

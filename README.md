@@ -3,8 +3,19 @@
 BatchNPA solves thousands of NPA semidefinite programs at once and returns a
 **certified upper bound** on the quantum value of each Bell inequality. All
 instances in a batch share one moment-matrix structure; only the Bell
-coefficients change. The solver is a batched ADMM that runs the whole batch
-through one compiled kernel (JAX on GPU or CPU).
+coefficients change. Two batched solvers are included: an interior-point method that
+returns a **proven interval** (lower and upper bound) for every instance, and an ADMM
+that runs the whole batch through one compiled kernel in reduced precision.
+
+![Throughput and tightness](results/pasc27/figures/regime.png)
+
+**Results** (one Apple M4 laptop; details in [docs/PASC27.md](docs/PASC27.md)):
+
+- All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 174 s.
+  Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755.
+- Quantum values of 3 x 100,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
+  in 71, 26 and 21 s, with no wrong label against independent level-2 intervals.
+- 3 to 7 times more certified bounds per second than Clarabel for n = 16 to 88, and tighter.
 
 Headline metric: certified bounds per second (and per joule) at a fixed accuracy.
 
@@ -14,11 +25,11 @@ Headline metric: certified bounds per second (and per joule) at a fixed accuracy
 |---|---|---|
 | 1 | Single-GPU JAX prototype, CHSH level 1 = 2√2 | **implemented** |
 | 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 and higher (`1+AB+AAB+ABB`, 3) | **implemented** (tests for known values included) |
-| 3 | FP64 certification; check against MOSEK | **done**: 0 violations on 450 random instances (`python -m batchnpa.bench.compare`) |
-| 4 | Reference solvers | CVXPY reference and a pinned interior-point worker pool (`solvers/reference.py`, `bench/cpu_baseline.py`); no C++ kernel |
+| 3 | FP64 certification; check against MOSEK | **done**: proven end to end (Rump's Cholesky test); 0 violations on 450 random instances (`python -m batchnpa.bench.compare`) |
+| 4 | Solvers | Batched ADMM and batched interior point (`solvers/`); references: CVXPY pool, Clarabel and MOSEK called directly (`bench/solvers.py`) |
 | 5 | Compaction, pipelining, sharding | **implemented**: slot compaction, tail re-packing, stall eviction with eigh/IPM rescue, certified early stop, `shard_map` over devices |
 | 6 | MPI across GPUs/nodes, Slurm | not started (single-GPU Slurm script in `bench_remote/`) |
-| 7 | Symmetry reduction | prototype on branch `FT-maths-edge-FHM` (`batchnpa/screen/`, relabelling orbits for certificate reuse); no block-diagonalisation yet |
+| 7 | Symmetry reduction | relabelling orbits for certificate reuse (`screen/`) and for the subset lattice (`lattice/`); no block-diagonalisation yet |
 | 8 | Benchmark campaign, release | **in progress**: CPU, T4, L4 and A100 runs logged in `docs/runs/runs.jsonl` |
 
 ## Install
@@ -50,6 +61,29 @@ C, offset = objective_matrices(ms, random_batch(CHSH_SCENARIO, 4096, seed_base=0
 res = BatchedADMM(ms, ADMMSettings(tol=1e-5)).solve(C, offset)  # FP32 on the device
 cert = certify_batch(ms, C, offset, res.dual_matrix)          # FP64, thread pool
 cert["bound"]                                                 # certified upper bounds
+```
+
+Proven intervals with the interior-point solver, here for three relaxations of different size in
+one batch (row masks):
+
+```python
+import numpy as np
+from batchnpa.builder import (I3322_SCENARIO, build_moment_structure, i3322, level_mask,
+                              mask_from_words, objective_matrices)
+from batchnpa.builder.objectives import cg_group_map
+from batchnpa.certify import certify_batch, certify_lower
+from batchnpa.solvers.ipm import BatchedIPM
+
+ms = build_moment_structure(I3322_SCENARIO, "2")
+cg = np.tile(i3322(), (3, 1))
+C, offset = objective_matrices(ms, cg)
+A = lambda x: (0, x, 0)
+mask = np.stack([level_mask(ms, "1+AB"), level_mask(ms, "2"),
+                 mask_from_words(ms, "1", [(A(0), A(1)), (A(1), A(0))])])
+solver = BatchedIPM(ms, tol=1e-9)
+res = solver.solve(C, offset, mask)
+upper = certify_batch(ms, C, offset, res.Y, mask=mask)["bound"]
+lower = certify_lower(ms, cg @ cg_group_map(ms), offset, res.y, solver.G0, solver.mu0, mask)
 ```
 
 ## How it works
@@ -99,10 +133,19 @@ We take Y = ρU from ADMM and shift it so every r_k is ≈ 0. Then λ_max(Y) ≈
 and the bound is tight. Because the inequality holds for any Y, a poorly
 converged instance still gets a valid, just looser, bound.
 
-*Caveat:* the λ_max error term is a LAPACK backward-error bound
-(10·n·ε·‖Y‖_F), not interval arithmetic. If you need a proof that holds to the
-last bit, replace it with a verified eigenvalue bound (e.g. Rump's Cholesky
-test). The code is written so that only this one term changes.
+Every rounding error is covered: λ_max(Y) < μ is proven with Rump's floating-point Cholesky
+test (`certify/verified.py`), the sums carry Higham's γ_k bounds, and the rounding of `C` is
+included. The assumptions are IEEE 754 arithmetic and a BLAS without Strassen-type products.
+`certify_lower` proves lower bounds on the relaxation in the same way.
+
+**Interior point** (`solvers/ipm.py`, JAX version `solvers/ipm_jax.py`). All instances share a
+strictly feasible moment matrix Γ₀. Starting there, the primal iterate stays feasible, so it
+is a lower bound at any time. The Schur matrix is a Gram matrix V Vᵀ, formed with one matrix
+product and one rank-k update per iteration, and 11 to 14 iterations are typical.
+
+**Row masks** (`builder/masks.py`). `solve(..., mask=m)` restricts instance i to the rows with
+`m[i, j] = True`, in both solvers and in the certificate, so one batch can hold relaxations of
+different size.
 
 ## Exact rational certificates (CGLMP₃ and I3322)
 
@@ -138,15 +181,20 @@ require malformed certificates to be rejected.
 
 ```
 batchnpa/
-  builder/   reduce.py, operators.py, moment.py, objectives.py
-  solvers/   common.py, admm_jax.py, admm_numpy.py, polyproj.py, reference.py
-  certify/   bounds.py
+  builder/   reduce.py, operators.py, moment.py, objectives.py, masks.py
+  solvers/   ipm.py, ipm_jax.py (interior point), admm_jax.py, admm_numpy.py, polyproj.py,
+             common.py, reference.py
+  certify/   bounds.py (upper), inner.py (lower), verified.py (Rump's Cholesky test)
+  screen/    certificate reuse: walls, orbits, transfer LP, see-saw strategies
+  lattice/   moment selection: symmetry, certified values of all subsets, exact checks
+  hierarchy.py, check_hierarchy.py   exact rational certificates
   parallel/  devices.py (CPU/GPU device sharding)
-  bench/     run, sweep, census, compare, cpu_baseline, safety, energy, roofline,
-             parse_console, runlog (replay.py on FT-maths-edge-FHM)
+  bench/     atlas, solvers, validate_masks, escalate, open_cases, figures (PASC27);
+             run, sweep, census, compare, replay, cpu_baseline, safety, energy, roofline, runlog
   pilot/     CHSH level-1 pilot with exact certificates (see below)
 bench_remote/  Modal app, Colab/Kaggle notebook, Slurm script
 notebooks/   chsh_gpu.ipynb (pilot on a free GPU)
+results/pasc27/  data and figures of docs/PASC27.md
 benchmarks/  pilot results (CPU) and benchmarks/runs/ (CPU, T4, L4, A100 run logs)
 tests/
 ```
