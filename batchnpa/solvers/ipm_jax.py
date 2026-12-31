@@ -21,7 +21,7 @@ of the shared feasible set. What is chosen for GPUs:
 * Mixed precision (``single_gap`` > 0): the iteration runs in FP32 until the relative gap is below
   single_gap and continues in FP64 from its best iterate. The Newton right-hand side contains the
   full dual residual, so the rounding of the FP32 phase is removed by the next steps. Instances that
-  do not converge from there are solved again in FP64 from the start.
+  do not converge from there (about one in a thousand) are solved again on the host in FP64.
 
 Masked instances run in the full template (rows outside S are decoupled identity blocks), which
 keeps one compiled shape for every row set. On a CPU use solvers.ipm_native.
@@ -276,7 +276,7 @@ class BatchedIPMJax:
                                "jax.config.update('jax_enable_x64', True)")
         from ..screen.geometry import interior_point
         from .ipm_native import analytic_center
-        self.ms, self.tol, self.device = ms, tol, device
+        self.ms, self.tol, self.device, self._host = ms, tol, device, None
         self.G0, self.mu0 = interior_point(ms)
         self.g0 = np.zeros(ms.G)
         self.g0[ms.cls.ravel()] = self.G0.ravel()
@@ -314,6 +314,13 @@ class BatchedIPMJax:
         gap, it, it32 = np.full(B, np.inf), np.zeros(B, int), np.zeros(B, int)
         hit, live = np.zeros(B, bool), np.zeros(B, bool)
         f32 = lambda a: a.astype("float32")
+        stage, last = {}, [time.perf_counter()]
+        stage["prepare"] = last[0] - t0
+
+        def clock(name):
+            now = time.perf_counter()
+            stage[name] = stage.get(name, 0.0) + now - last[0]
+            last[0] = now
 
         def chunks(ids, size):                                   # the last one is padded: one shape
             for s in range(0, len(ids), size):
@@ -341,20 +348,32 @@ class BatchedIPMJax:
                 good = g32 < 0.1                                 # else stalled early: start over
                 y1 = jax.numpy.where(good[:, None], y32, y1)
                 Z1 = jax.numpy.where(good[:, None, None], Z32, Z1)
+                Z1.block_until_ready()
+                clock("fp32")
             store(part, self._run(wj, y1, Z1, mj, tj, Q), i32)
-        for warm in (True, False):                               # finish the tail, then retry failures
-            todo = np.flatnonzero(~((gap <= self.tol) | hit) & (live if warm else True))
-            if not warm and self._run32 is None:
-                break                                            # those already started in FP64
-            for part, idx in chunks(todo, Q or P):
-                wj, y1, mj, tj = put(ws[idx]), put((yb if warm else y0)[idx]), put(mask[idx]), put(tg[idx])
-                Z1 = put(Zb[idx]) if warm else self._begin(wj, y1, mj)
-                store(part, self._run(wj, y1, Z1, mj, tj, 0), keep=True)
+            clock("fp64")
+        for part, idx in chunks(np.flatnonzero(~((gap <= self.tol) | hit) & live), Q or P):         # the tail
+            store(part, self._run(put(ws[idx]), put(yb[idx]), put(Zb[idx]), put(mask[idx]), put(tg[idx]), 0), keep=True)
+        clock("tail")
+        failed = np.flatnonzero(~((gap <= self.tol) | hit))
+        if len(failed):                                          # a few: not worth another device batch
+            from .ipm_native import make_ipm
+            if self._host is None:
+                self._host = make_ipm(ms, self.tol)
+            Cs = np.where(ms.fixed_mask, 0.0, 1.0 / np.maximum(ms.counts, 1))
+            wf = np.zeros((len(failed), ms.G))
+            wf[:, self.free] = ws[failed]
+            q = self._host.solve((wf * Cs)[:, ms.cls], mask=mask[failed])
+            take = q.gap < gap[failed]
+            k = failed[take]
+            yb[k], Zb[k], gap[k] = q.y[take][:, self.free], -q.Y[take], q.gap[take]
+            it[failed] += q.iters
+        clock("host")
         y = np.tile(np.where(ms.fixed_mask, ms.fixed_vals, self.g0), (B, 1))
         y[:, self.free] = yb
         return IPMResult(y=y, Y=-Zb * scale[:, None, None], value=(w * yb).sum(axis=1) + offset,
                          iters=it, converged=(gap <= self.tol) | hit, gap=gap,
                          solve_time=time.perf_counter() - t0,
                          meta={"backend": "jax-ipm", "tol": self.tol, "batch": P, "single_gap": self.single_gap,
-                               "iters_fp32": it32, "target_reached": hit,
+                               "iters_fp32": it32, "stage_s": stage, "on_host": len(failed), "target_reached": hit,
                                "device": str(self.device or jax.devices()[0])})

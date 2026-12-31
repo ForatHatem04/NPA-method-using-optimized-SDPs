@@ -57,7 +57,8 @@ def main(argv=None):
             w = (up - lo) / (1 + np.abs(lo))
             rows.append({"level": level, "n": ms.n, "batch": B, "fp32_until_gap": gap,
                          "solves_per_s": B / r.solve_time, "iters": float(r.iters.mean()),
-                         "iters_fp32": float(r.meta["iters_fp32"].mean()), "width_median": float(np.median(w)),
+                         "iters_fp32": float(r.meta["iters_fp32"].mean()), "on_host": r.meta.get("on_host"),
+                         "stage_s": r.meta.get("stage_s"), "width_median": float(np.median(w)),
                          "width_max": float(w.max()), "target_solves_per_s": B / q.solve_time,
                          "target_proven": float(proven.mean()) if hit.any() else None})
             print(rows[-1], flush=True)
