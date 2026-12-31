@@ -17,15 +17,16 @@ from functools import lru_cache
 from pathlib import Path
 
 SOURCES = [Path(__file__).with_name(f) for f in ("ipm.c", "seesaw.c")]
+HEADERS = [Path(__file__).with_name("ipm_kernel.h")]
 COMMON = ["-O3", "-ffp-contract=fast", "-fno-math-errno", "-shared", "-fPIC"]
 TUNING = (["-mcpu=native"], ["-march=native"], [])           # first one the compiler accepts
 
 
 def _build() -> Path | None:
     cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    if not cc or not all(f.exists() for f in SOURCES):
+    if not cc or not all(f.exists() for f in SOURCES + HEADERS):
         return None
-    key = hashlib.sha256("|".join([*(f.read_text() for f in SOURCES), cc, *COMMON, platform.machine(),
+    key = hashlib.sha256("|".join([*(f.read_text() for f in SOURCES + HEADERS), cc, *COMMON, platform.machine(),
                                    platform.processor(), platform.node()]).encode()).hexdigest()[:20]
     cache = Path(os.environ.get("BATCHNPA_CACHE", Path.home() / ".cache" / "batchnpa"))
     out = cache / f"native-{key}.so"
@@ -47,16 +48,16 @@ def _build() -> Path | None:
     return None
 
 
-def _potrf():
-    """Address of LAPACK's dpotrf from SciPy (used for large Schur matrices), or None."""
+def _lapack(name: str):
+    """Address of a LAPACK routine from SciPy (Cholesky of large Schur matrices), or None."""
     try:
         from scipy.linalg import cython_lapack
-        cap = cython_lapack.__pyx_capi__["dpotrf"]
-        name = ctypes.pythonapi.PyCapsule_GetName
-        name.restype, name.argtypes = ctypes.c_char_p, [ctypes.py_object]
+        cap = cython_lapack.__pyx_capi__[name]
+        tag = ctypes.pythonapi.PyCapsule_GetName
+        tag.restype, tag.argtypes = ctypes.c_char_p, [ctypes.py_object]
         ptr = ctypes.pythonapi.PyCapsule_GetPointer
         ptr.restype, ptr.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
-        return ptr(cap, name(cap))
+        return ptr(cap, tag(cap))
     except Exception:  # noqa: BLE001 - optional fast path
         return None
 
@@ -74,7 +75,7 @@ def library():
         return None
     lib.npa_ipm_batch.restype = ctypes.c_int
     lib.npa_seesaw.restype = ctypes.c_int
-    lib.potrf = _potrf()
+    lib.dpotrf, lib.spotrf = _lapack("dpotrf"), _lapack("spotrf")
     return lib
 
 

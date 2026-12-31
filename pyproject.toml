@@ -27,7 +27,7 @@ figures = ["matplotlib>=3.8"]
 include = ["batchnpa*"]
 
 [tool.setuptools.package-data]
-"batchnpa.native" = ["*.c"]
+"batchnpa.native" = ["*.c", "*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

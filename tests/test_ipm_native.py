@@ -53,7 +53,7 @@ def test_shared_start_is_dual_feasible():
     ms = build_moment_structure(I3322_SCENARIO, "2")
     cg = random_batch(I3322_SCENARIO, 10, seed_base=2)
     for it in (0, 1, 3):                            # stop after a few iterations
-        _, up, r, s = solve(ms, cg, max_iter=it)
+        _, up, r, s = solve(ms, cg, max_iter=it, single_gap=0)
         res = group_sums(ms, -r.Y) + cg @ cg_group_map(ms)
         assert np.abs(res[:, ~ms.fixed_mask]).max() < 1e-9 and np.linalg.eigvalsh(r.Y).max() < 0
         assert np.isfinite(up).all()
@@ -113,3 +113,18 @@ def test_fallback_without_a_compiler(monkeypatch):
     assert isinstance(s, BatchedIPM) and abs(s.solve(C, off).value[0] - 2 * np.sqrt(2)) < 1e-6
     with pytest.raises(RuntimeError):
         ipm_native.NativeIPM(ms)
+
+
+@pytest.mark.parametrize("level", ["1+AB", "2", "1+AB+AAB+ABB"])
+def test_mixed_precision_reaches_the_fp64_result(level):
+    ms = build_moment_structure(I3322_SCENARIO, level)
+    cg = random_batch(I3322_SCENARIO, 60 if ms.n < 50 else 8, seed_base=31)
+    lo, up, r, _ = solve(ms, cg, 1e-8, single_gap=1e-2)
+    l2, u2, q, _ = solve(ms, cg, 1e-8, single_gap=0)
+    assert r.meta["iters_fp32"].min() >= 2 and q.meta["iters_fp32"].max() == 0
+    assert (up - lo).max() < 1e-6 and (np.maximum(lo, l2) <= np.minimum(up, u2)).all()
+    v = cg @ deterministic_points(I3322_SCENARIO).T
+    target = v.max(1) + 1e-4 * (v.max(1) - v.min(1))
+    _, u, t, _ = solve(ms, cg, target=target)
+    hit = t.meta["target_reached"]
+    assert np.array_equal(hit, up <= target) and (u[hit] <= target[hit]).all()

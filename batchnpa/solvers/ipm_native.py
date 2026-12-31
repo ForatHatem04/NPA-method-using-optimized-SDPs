@@ -18,6 +18,11 @@ What is different from the NumPy version, besides the language:
   NumPy version loses a factor 2 to 4 when all cores are busy, because its matrix products
   share one matrix unit per core cluster.
 
+* Mixed precision (``single_gap`` > 0): the iteration runs in FP32, whose vectors are twice as wide,
+  until the relative gap is below single_gap, and continues in FP64 from that state. If a
+  ``target`` is proven in FP32 with a margin for its rounding, FP64 is not used at all. An FP32
+  state that turns out unusable is discarded and the instance restarts in FP64.
+
 The output is certified by the caller exactly like that of any other solver.
 """
 from __future__ import annotations
@@ -32,6 +37,16 @@ from ..builder.moment import MomentStructure
 from ..certify.bounds import group_sums
 from ..native import library
 from .ipm import BatchedIPM, IPMResult
+
+
+SINGLE_GAP, SINGLE_MAX_N = 1e-2, 60     # default switch from FP32 to FP64, and up to which size
+
+
+def default_single_gap(n: int) -> float:
+    """Measured (bench.precision): switching at 1e-2 gains 5 % at n = 7, 10 % at 16, 15 % at 28 and
+    20 % at 52. A later switch costs more iterations than it saves, and at n = 88 FP32 does not
+    pay off at all."""
+    return SINGLE_GAP if n <= SINGLE_MAX_N else 0.0
 
 
 def analytic_center(ms: MomentStructure, G0: np.ndarray, max_iter: int = 60):
@@ -74,13 +89,15 @@ class NativeIPM:
     kernel cannot be built; use ``make_ipm`` to fall back to NumPy."""
 
     def __init__(self, ms: MomentStructure, tol: float = 1e-8, max_iter: int = 40, patience: int = 3,
-                 threads: int | None = None, correctors: int | None = None):
+                 threads: int | None = None, correctors: int | None = None,
+                 single_gap: float | None = None):
         from ..screen.geometry import interior_point
         self._lib = library()
         if self._lib is None:
             raise RuntimeError("the native interior-point kernel is not available (no C compiler?)")
         self.ms, self.tol, self.max_iter, self.patience = ms, tol, max_iter, patience
         self.threads = threads or os.cpu_count() or 1
+        self.single_gap = default_single_gap(ms.n) if single_gap is None else single_gap
         # one repeated corrector pays off once the factorization dominates an iteration
         self.correctors = (1 if ms.n >= 20 else 0) if correctors is None else correctors
         self.G0, self.mu0 = interior_point(ms)
@@ -115,7 +132,7 @@ class NativeIPM:
             target = np.ascontiguousarray(target - 1e-10 * (1 + np.abs(target)))
         y = np.tile(np.where(ms.fixed_mask, ms.fixed_vals, self.g0), (B, 1))
         Y = np.zeros((B, ms.n, ms.n))
-        it, gap = np.zeros(B, np.int32), np.full(B, np.inf)
+        it, it32, gap = np.zeros(B, np.int32), np.zeros(B, np.int32), np.full(B, np.inf)
         st = np.full(B, 3, np.uint8)
         P = lambda a, t: None if a is None else a.ctypes.data_as(ctypes.POINTER(t))
         cls = np.ascontiguousarray(ms.cls, dtype=np.int32)
@@ -124,12 +141,14 @@ class NativeIPM:
         fv, center = np.ascontiguousarray(ms.fixed_vals, float), np.ascontiguousarray(self.center, float)
         if B and self._lib.npa_ipm_batch(
                 B, ms.n, ms.G, P(cls, i32), P(fixed, u8), P(fv, dbl), P(center, dbl), P(mask, u8), P(w, dbl),
-                P(target, dbl), dbl(self.tol), self.max_iter, self.patience, self.correctors, self.threads,
-                ctypes.c_void_p(self._lib.potrf), P(y, dbl), P(Y, dbl), P(it, i32), P(gap, dbl), P(st, u8)):
+                P(target, dbl), dbl(self.tol), dbl(self.single_gap), self.max_iter, self.patience, self.correctors,
+                self.threads, ctypes.c_void_p(self._lib.dpotrf), ctypes.c_void_p(self._lib.spotrf), P(y, dbl),
+                P(Y, dbl), P(it, i32), P(it32, i32), P(gap, dbl), P(st, u8)):
             raise MemoryError("native interior-point kernel: allocation failed")
         return IPMResult(y=y, Y=Y, value=(w * y).sum(axis=1) + offset, iters=it.astype(int),
                          converged=(st == 0) | (st == 2), gap=gap, solve_time=time.perf_counter() - t0,
                          meta={"backend": "native-ipm", "tol": self.tol, "threads": self.threads,
+                               "single_gap": self.single_gap, "iters_fp32": it32.astype(int),
                                "target_reached": st == 2})
 
 
