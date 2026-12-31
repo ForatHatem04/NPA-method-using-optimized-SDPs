@@ -172,9 +172,18 @@ def full_to_cg_matrix(sc: Scenario) -> np.ndarray:
 
 
 def full_to_cg_batch(sc: Scenario, c: np.ndarray) -> np.ndarray:
-    """Vectorized full_to_cg for a (B, oa, ob, ia, ib) batch."""
+    """Vectorized full_to_cg for a (B, oa, ob, ia, ib) batch.
+
+    Each instance is mapped with its own small matmul, so instance ``i`` is
+    bit-identical whether the batch is run whole or split across ranks (census and
+    sweep split batches this way). One large matmul is BLAS-blocking dependent and
+    can differ in the last bit with the batch size, which breaks split invariance.
+    """
     c = np.asarray(c, dtype=np.float64)
-    return c.reshape(c.shape[0], -1) @ full_to_cg_matrix(sc).T
+    if c.shape[0] == 0:
+        return np.zeros((0, sc.n_cg))
+    M = full_to_cg_matrix(sc).T  # (oa*ob*ia*ib, n_cg)
+    return np.stack([row.reshape(-1) @ M for row in c])
 
 
 def random_batch(sc: Scenario, size: int, seed_base: int = 0, start: int = 0) -> np.ndarray:

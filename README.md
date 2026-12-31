@@ -13,13 +13,13 @@ Headline metric: certified bounds per second (and per joule) at a fixed accuracy
 | Phase | Content | State |
 |---|---|---|
 | 1 | Single-GPU JAX prototype, CHSH level 1 = 2√2 | **implemented** |
-| 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 | **implemented** (tests for known values included) |
+| 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 and higher (`1+AB+AAB+ABB`, 3) | **implemented** (tests for known values included) |
 | 3 | FP64 certification; check against MOSEK | **done**: 0 violations on 450 random instances (`python -m batchnpa.bench.compare`) |
-| 4 | C++/OpenMP CPU kernel + reference solvers | CVXPY reference (`solvers/reference.py`) only |
-| 5 | Masking vs compaction, pipelining | masking implemented |
-| 6 | MPI across GPUs/nodes, Slurm | not started |
-| 7 | Symmetry reduction | not started |
-| 8 | Benchmark campaign, release | not started |
+| 4 | Reference solvers | CVXPY reference and a pinned interior-point worker pool (`solvers/reference.py`, `bench/cpu_baseline.py`); no C++ kernel |
+| 5 | Compaction, pipelining, sharding | **implemented**: slot compaction, tail re-packing, stall eviction with eigh/IPM rescue, certified early stop, `shard_map` over devices |
+| 6 | MPI across GPUs/nodes, Slurm | not started (single-GPU Slurm script in `bench_remote/`) |
+| 7 | Symmetry reduction | prototype on branch `FT-maths-edge-FHM` (`batchnpa/screen/`, relabelling orbits for certificate reuse); no block-diagonalisation yet |
+| 8 | Benchmark campaign, release | **in progress**: CPU, T4, L4 and A100 runs logged in `docs/runs/runs.jsonl` |
 
 ## Install
 
@@ -109,15 +109,15 @@ test). The code is written so that only this one term changes.
 ```
 batchnpa/
   builder/   reduce.py, operators.py, moment.py, objectives.py
-  solvers/   common.py, admm_jax.py, admm_numpy.py, reference.py, cpu/ (C++ kernel, Phase 4)
+  solvers/   common.py, admm_jax.py, admm_numpy.py, polyproj.py, reference.py
   certify/   bounds.py
-  parallel/  (MPI driver, pipeline — Phases 5–6)
-  bench/     run.py, sweep.py, census.py, roofline.py, parse_console.py
+  parallel/  devices.py (CPU/GPU device sharding)
+  bench/     run, sweep, census, compare, cpu_baseline, safety, energy, roofline,
+             parse_console, runlog (replay.py on FT-maths-edge-FHM)
   pilot/     CHSH level-1 pilot with exact certificates (see below)
-  slurm/     (Phase 6)
 bench_remote/  Modal app, Colab/Kaggle notebook, Slurm script
 notebooks/   chsh_gpu.ipynb (pilot on a free GPU)
-benchmarks/  pilot results (CPU)
+benchmarks/  pilot results (CPU) and benchmarks/runs/ (CPU, T4, L4, A100 run logs)
 tests/
 ```
 

@@ -115,3 +115,18 @@ def test_orbit_index_finds_every_close_image():
     assert np.allclose(sc_, ref, atol=1e-5)
     assert np.allclose(np.einsum("qkm,qm->qk", lib.sign[gg] * np.take_along_axis(
         V[i], lib.perm[gg], axis=2), D), sc_, atol=1e-5)          # (i, g) really scores sc_
+
+
+def test_certify_batch_rigorous_option():
+    """rigorous=True (Cholesky proof of lambda_max) stays valid and within 1e-6 of the default."""
+    from batchnpa.builder import random_batch
+    from batchnpa.certify import certify_batch
+    from batchnpa.solvers import ADMMSettings, admm_numpy
+    sc = I3322_SCENARIO
+    ms = build_moment_structure(sc, "1+AB")
+    C, off = objective_matrices(ms, random_batch(sc, 6, seed_base=5))
+    res = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-6, check_every=10))
+    fast = certify_batch(ms, C, off, res.dual_matrix, workers=1)["bound"]
+    rig = certify_batch(ms, C, off, res.dual_matrix, workers=1, rigorous=True)["bound"]
+    assert np.isfinite(rig).all()
+    assert (rig >= fast - 1e-9).all() and (rig - fast).max() < 1e-6
