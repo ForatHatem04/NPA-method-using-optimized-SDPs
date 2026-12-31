@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path("results/pasc27")
-BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
+BLUE, ORANGE, AQUA, INK3 = "#257de0", "#f47230", "#00b894", "#4a4a4a"
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 SEQ = ["#dbe9fa", "#a9cbf3"]
 
@@ -66,13 +66,14 @@ def regime(plt):
     f = ROOT / "regime/cpu_m4.json"
     rows = json.loads(f.read_text())["rows"]
     names = {"native": ("BatchNPA interior point", BLUE), "clarabel": ("Clarabel (direct API)", ORANGE),
-             "admm": ("BatchNPA ADMM", AQUA)}
+             "admm": ("BatchNPA ADMM", AQUA), "mosek": ("MOSEK (dual form)", INK3)}
+    marks = {"native": "o", "clarabel": "s", "admm": "^", "mosek": "D"}          # not by colour alone
     fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9), gridspec_kw={"wspace": 0.28})
     for key, (label, c) in names.items():
         r = [x for x in rows if x["solver"] == key]
         n = [x["n"] for x in r]
-        a.loglog(n, [x["bounds_per_s"] for x in r], "-o", color=c, ms=6, mec="white", mew=1, label=label)
-        b.loglog(n, [x["excess_median"] for x in r], "-o", color=c, ms=6, mec="white", mew=1, label=label)
+        a.loglog(n, [x["bounds_per_s"] for x in r], "-" + marks[key], color=c, ms=6, mec="white", mew=1, label=label)
+        b.loglog(n, [x["excess_median"] for x in r], "-" + marks[key], color=c, ms=6, mec="white", mew=1, label=label)
     for ax in (a, b):
         t = sorted({x["n"] for x in rows})
         ax.set_xticks(t, [str(v) for v in t])

@@ -269,7 +269,7 @@ class BatchedIPMJax:
                  batch: int | None = None, device=None, single_gap: float | None = None):
         """batch: instances per device call (default: as many as fit into about 2 GB).
         single_gap: relative gap at which FP32 hands over to FP64; 0: FP64 only. Default: 1e-2 on
-        accelerators, 0 on a CPU."""
+        accelerators for n <= 32 (17 to 28 % faster on a T4), else 0 (28 % slower at n = 52)."""
         import jax
         if not jax.config.jax_enable_x64:
             raise RuntimeError("the interior-point solver needs FP64: "
@@ -282,7 +282,7 @@ class BatchedIPMJax:
         self.g0[ms.cls.ravel()] = self.G0.ravel()
         self.center, _ = analytic_center(ms, self.G0)
         if single_gap is None:
-            single_gap = 0.0 if (device or jax.devices()[0]).platform == "cpu" else 1e-2
+            single_gap = 0.0 if (device or jax.devices()[0]).platform == "cpu" or ms.n > JACOBI else 1e-2
         self.single_gap = single_gap
         self._begin, self._run, self.free, per_instance = _build(ms, tol, max_iter, patience)
         self._run32 = _build(ms, single_gap, max_iter, 2, "float32")[1] if single_gap > 0 else None
