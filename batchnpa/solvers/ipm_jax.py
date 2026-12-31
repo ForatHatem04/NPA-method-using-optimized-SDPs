@@ -180,7 +180,9 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype:
             XZ = (X * Z).sum(axis=(1, 2))
             rd = jnp.abs(w + total(Z)).sum(axis=1)
             gp = (jnp.abs(XZ) + rd) / (1 + jnp.abs((w * y).sum(axis=1)))
-            hit = (F0 * Z).sum(axis=(1, 2)) + rd <= target
+            # the certificate moves the residual into Z, which can cost its smallest eigenvalue up to
+            # rd in every direction; this matters just after the FP32 phase
+            hit = (F0 * Z).sum(axis=(1, 2)) + (1 + size) * rd <= target
             Lx, Lz = jnp.linalg.cholesky(X), jnp.linalg.cholesky(Z + pad)
             inside = jnp.isfinite(Lx[:, -1, -1]) & jnp.isfinite(Lz[:, -1, -1])
             hit = hit & inside
