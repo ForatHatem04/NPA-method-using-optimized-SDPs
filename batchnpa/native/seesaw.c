@@ -119,6 +119,7 @@ static void mhm(int d, const cx *A, const cx *B, cx *C) {
 typedef struct {
     int N, ma, mb, d, restarts, iters;
     const double *coef, *enough;
+    const uint64_t *ids;                 /* names the random stream of an instance, wherever it sits */
     uint64_t seed;
     double *Psi, *A, *B, *value;
     int32_t *used;
@@ -198,7 +199,7 @@ static void *worker(void *arg) {
         double best = -INFINITY;
         int r = 0;
         for (; r < J->restarts && best < J->enough[n]; r++) {
-            uint64_t s = J->seed + 0x632be59bd9b4e019ull * (uint64_t)n + 0xd6e8feb86659fd93ull * (uint64_t)r;
+            uint64_t s = J->seed + 0x632be59bd9b4e019ull * J->ids[n] + 0xd6e8feb86659fd93ull * (uint64_t)r;
             rng_next(&s);
             double v = run(J, J->coef + (size_t)n * m, s, Psi, A, B, J->enough[n]);
             if (v > best) {
@@ -212,11 +213,11 @@ static void *worker(void *arg) {
         J->used[n] = r;
     }
 }
-int npa_seesaw(int N, int ma, int mb, int d, int restarts, int iters, uint64_t seed, const double *coef,
-               const double *enough, int threads, double *Psi, double *A, double *B, double *value, int32_t *used) {
+int npa_seesaw(int N, int ma, int mb, int d, int restarts, int iters, uint64_t seed, const uint64_t *ids,
+               const double *coef, const double *enough, int threads, double *Psi, double *A, double *B, double *value, int32_t *used) {
     if (d < 1 || d > MAXD || ma > 16 || mb > 16) return 1;
     job_t J = {.N = N, .ma = ma, .mb = mb, .d = d, .restarts = restarts, .iters = iters, .coef = coef,
-               .enough = enough, .seed = seed, .Psi = Psi, .A = A, .B = B, .value = value, .used = used};
+               .enough = enough, .ids = ids, .seed = seed, .Psi = Psi, .A = A, .B = B, .value = value, .used = used};
     atomic_init(&J.next, 0);
     if (threads > N) threads = N;
     pthread_t *th = malloc(sizeof(pthread_t) * (threads > 0 ? threads : 1));

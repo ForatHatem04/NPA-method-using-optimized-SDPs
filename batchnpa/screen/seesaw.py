@@ -19,8 +19,10 @@ coordinatewise error bound, using only FP64 and proven steps:
     a projective one in a larger space), and the state is Psi / ||Psi||_F. The exact point
     y_true of this strategy is in the quantum set, hence in Q_k for every level k;
   * |y_true - y_computed| <= e: replacing A by A / (1 + eta) moves a marginal by at most eta
-    and a correlator by at most 2 eta + eta^2; evaluating the traces costs at most
-    gamma_K d^3 with K = 16 d + 16 real roundings per term, since all entries are <= 1 + eta.
+    and a correlator by at most 2 eta + eta^2. Evaluating the traces costs at most gamma_K times the
+    sum of the moduli of all terms, where a term passes at most K = 4 d^2 + 16 d + 16 real roundings
+    in any order of summation (einsum may add the d^2 products of a triple sum one by one), and
+    sum |Psi_ji| |A_jk| |Psi_kl| |B_il| <= (1 + eta)^2 (sum |Psi|)^2 <= (1 + eta)^2 d^2 ||Psi||_F^2.
 """
 from __future__ import annotations
 
@@ -105,10 +107,11 @@ def seesaw(sc, d_vec: np.ndarray, dim: int = 2, restarts: int = 16, iters: int =
 
 
 def seesaw_native(sc, d_vec: np.ndarray, dim: int = 2, restarts: int = 16, iters: int = 60, seed: int = 0,
-                  enough: np.ndarray | None = None, threads: int | None = None):
+                  enough: np.ndarray | None = None, threads: int | None = None, ids: np.ndarray | None = None):
     """The same search in native code with threads (native/seesaw.c); returns the tuple of
-    ``seesaw``. enough: optional (N,); an instance stops once its value reaches it. Start
-    states depend on (seed, instance index, restart) only. Falls back to ``seesaw`` if the
+    ``seesaw``. enough: optional (N,); an instance stops once its value reaches it. ids: optional
+    (N,) integers that name the instances; start states depend on (seed, id, restart) only, so a
+    result does not depend on batch size, order or threads (default: the position in d_vec). Falls back to ``seesaw`` if the
     kernel is not available."""
     import ctypes
     import os
@@ -124,8 +127,11 @@ def seesaw_native(sc, d_vec: np.ndarray, dim: int = 2, restarts: int = 16, iters
     Psi = np.zeros((N, dim, dim), np.complex128)
     A, B = np.zeros((N, ma, dim, dim), np.complex128), np.zeros((N, mb, dim, dim), np.complex128)
     val, used = np.zeros(N), np.zeros(N, np.int32)
+    ids = np.arange(N, dtype=np.uint64) if ids is None else np.ascontiguousarray(ids, dtype=np.uint64)
+    if ids.shape != (N,):
+        raise ValueError(f"ids must have shape {(N,)}, got {ids.shape}")
     P = lambda a, t=ctypes.c_double: a.ctypes.data_as(ctypes.POINTER(t))
-    if N and lib.npa_seesaw(N, ma, mb, dim, restarts, iters, ctypes.c_uint64(seed * 1000003 + 17), P(cf), P(stop),
+    if N and lib.npa_seesaw(N, ma, mb, dim, restarts, iters, ctypes.c_uint64(seed * 1000003 + 17), P(ids, ctypes.c_uint64), P(cf), P(stop),
                             threads or os.cpu_count() or 1, P(Psi), P(A), P(B), P(val), P(used, ctypes.c_int32)):
         raise ValueError("see-saw: local dimension 1 to 4 and at most 16 inputs per party")
     return Psi, A, B, val * nrm
@@ -156,8 +162,25 @@ def strategy_points(Psi: np.ndarray, A: np.ndarray, B: np.ndarray):
     EB = np.einsum("nij,nyij->ny", Ph @ Psi, B).real                # tr(Psi^* Psi B^T)
     EAB = np.einsum("nxij,nyij->nxy", PAP, B).real
     y = np.concatenate([EA, EB, EAB.reshape(N, -1)], axis=1) / n2[:, None]
-    # every term of the sums is a product of at most 4 entries of modulus <= (1 + eta)^2, and
-    # sum |terms| <= d^3 (1 + eta)^2 n2 (Cauchy-Schwarz on Psi; |A_ij|, |B_ij| <= 1 + eta)
-    ev = 2 * gamma(16 * d + 16) * d ** 3 * (1 + eta) ** 2
+    # sum |terms| <= d^2 (1 + eta)^2 n2 and at most 4 d^2 + 16 d + 16 roundings per term (docstring)
+    ev = 2 * gamma(4 * d * d + 16 * d + 16) * d ** 2 * (1 + eta) ** 2
     e = np.nextafter((2 * eta + eta ** 2 + ev) * (1 + 1e-12), np.inf)
     return y, e
+
+
+def proven_lower(sc, cg: np.ndarray, Psi: np.ndarray, A: np.ndarray, B: np.ndarray):
+    """(value (N,), y, e): proven lower bounds on the quantum values of the CG vectors cg (N, n_cg)
+    from one strategy each, and the points of strategy_points. -inf where a strategy is not finite."""
+    from .geometry import cg_to_corr
+    from .library import safe_sum_down
+    ok = np.isfinite(Psi).all((1, 2)) & np.isfinite(A).all((1, 2, 3)) & np.isfinite(B).all((1, 2, 3))
+    d0, d, err = cg_to_corr(sc, cg)
+    y, e = np.zeros_like(d), np.full(len(d), np.inf)
+    if ok.any():
+        y[ok], e[ok] = strategy_points(Psi[ok], A[ok], B[ok])
+    out = np.full(len(d), -np.inf)
+    ok &= np.isfinite(y).all(1) & np.isfinite(e)
+    a = np.abs(d[ok])
+    m = a.sum(1) * e[ok] + 4 * gamma(d.shape[1] + 2) * (a * np.abs(y[ok])).sum(1)
+    out[ok] = safe_sum_down(d0[ok], (d[ok] * y[ok]).sum(1), -m, -err[ok])
+    return out, y, e

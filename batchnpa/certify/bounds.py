@@ -129,12 +129,34 @@ def aligned_dual(ms: MomentStructure, C: np.ndarray, Y0: np.ndarray,
     return Y + np.where(M, shift[:, flat].reshape(B, n, n), 0.0)
 
 
+def check_rows(ms: MomentStructure, mask: np.ndarray | None = None, C: np.ndarray | None = None):
+    """ValueError unless the row sets satisfy what the bound assumes: the identity is in, every other
+    word has a parent in the set (builder.masks.suffix_closed), and every moment the objective uses
+    has an entry in S x S. Without a mask the answer depends on the structure only and is cached."""
+    from ..builder.masks import suffix_closed
+    if mask is None:
+        if not hasattr(ms, "_rows_ok"):
+            ms._rows_ok = bool(suffix_closed(ms, np.ones(ms.n, bool))[0])
+        ok = ms._rows_ok
+    else:
+        ok = suffix_closed(ms, mask).all()
+    if not ok:
+        raise ValueError("a row set lacks the identity or is not closed under dropping a letter; the "
+                         "moment bounds of the certificate would not hold")
+    if mask is not None and C is not None:
+        M = mask[:, :, None] & mask[:, None, :]
+        if np.any((group_sums(ms, np.abs(C)) > 0) & (group_sums(ms, M.astype(np.float64)) == 0)):
+            raise ValueError("the objective uses a moment outside the masked block")
+
+
 def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: np.ndarray,
                    mask: np.ndarray | None = None, rigorous: bool = True) -> dict:
     """The certificate for a chunk of instances (see the module docstring).
 
     Non-finite instances get bound = +inf and ok = False."""
     B, n = C.shape[0], ms.n
+    if mask is not None:
+        check_rows(ms, mask, C)
     Y0 = np.asarray(Y0, dtype=np.float64)
     C = np.asarray(C, dtype=np.float64)
     offset = np.asarray(offset, dtype=np.float64)
@@ -170,6 +192,41 @@ def _certify_chunk(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y0: n
             "eq_residual": eq_residual, "correction": bound - dual_value, "ok": np.ones(B, bool)}
 
 
+def _native_bounds(ms: MomentStructure, C, offset, Y, threads):
+    """native/certify.c: (bounds, settled). It runs the steps of _certify_chunk with the single test
+    -Y > 0, which is all an interior-point dual needs; where that test fails settled is False and the
+    general NumPy code decides. None without the kernel."""
+    import ctypes
+
+    from ..native import library
+    lib = library()
+    if lib is None or not len(C):
+        return None
+    C, Y, offset = (np.ascontiguousarray(a, dtype=np.float64) for a in (C, Y, offset))
+    bound, ok = np.empty(len(C)), np.zeros(len(C), np.uint8)
+    cls, fixed = np.ascontiguousarray(ms.cls, np.int32), np.ascontiguousarray(ms.fixed_mask, np.uint8)
+    cnt, val = np.ascontiguousarray(ms.counts, np.float64), np.ascontiguousarray(ms.fixed_vals, np.float64)
+    P = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+    if lib.npa_certify(len(C), ms.n, ms.G, P(cls), P(fixed), P(cnt), P(val), P(C), P(offset), P(Y), threads,
+                       P(bound), P(ok)):
+        return None
+    return bound, ok.astype(bool)
+
+
+def certified_upper(ms: MomentStructure, C: np.ndarray, offset, Y: np.ndarray, workers: int | None = None) -> np.ndarray:
+    """(B,) proven upper bounds: certify_batch(...)["bound"] where only the bound is needed. The native
+    code handles the usual case, certify_batch everything else."""
+    check_rows(ms)
+    offset = np.broadcast_to(np.asarray(offset, dtype=np.float64), (len(C),))
+    r = _native_bounds(ms, C, offset, Y, workers or os.cpu_count() or 1)
+    if r is None:
+        return certify_batch(ms, C, offset, Y, workers=workers, chunk=256)["bound"]
+    bound, ok = r
+    if not ok.all():
+        bound[~ok] = certify_batch(ms, C[~ok], offset[~ok], Y[~ok], workers=workers, chunk=256)["bound"]
+    return bound
+
+
 def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.ndarray,
                   workers: int | None = None, chunk: int = 1024, rigorous: bool = True,
                   mask: np.ndarray | None = None) -> dict:
@@ -187,6 +244,8 @@ def certify_batch(ms: MomentStructure, C: np.ndarray, offset: np.ndarray, Y: np.
         mask = np.asarray(mask, dtype=bool)
         if mask.shape != (B, ms.n):
             raise ValueError(f"mask must have shape {(B, ms.n)}, got {mask.shape}")
+    if mask is None:                                        # masks are checked chunk by chunk
+        check_rows(ms)
     starts = list(range(0, B, chunk))
     workers = workers or min(len(starts), os.cpu_count() or 1)
 

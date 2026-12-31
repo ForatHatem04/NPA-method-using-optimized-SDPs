@@ -55,8 +55,9 @@ static void FN(mm)(int n, int shape, const REAL *A, const REAL *B, REAL *C) {
     }
 }
 /* T[i,j] = sum_e Xi[p_e, i] Z[q_e, j] for i, j >= r (j from the vector boundary below r on):
- * the part of X^-1 F_l Z that the Schur matrix reads, with (p_e, q_e) the entries of group l. */
-static void FN(schur_block)(int n, int r, int ne, const int *ent, const REAL *Xi, const REAL *Z, REAL *T) {
+ * the part of X^-1 F_l Z that the Schur matrix reads, with (p_e, q_e) the entries of group l;
+ * ep and eq hold p_e and q_e times the leading dimension. */
+static void FN(schur_block)(int n, int r, int ne, const int *ep, const int *eq, const REAL *Xi, const REAL *Z, REAL *T) {
     const int ld = LDR(n), j0 = r & ~(VL - 1);
     int i = r;
     for (; i + 4 <= n; i += 4)
@@ -64,7 +65,7 @@ static void FN(schur_block)(int n, int r, int ne, const int *ent, const REAL *Xi
             const int two = j + VL < ld;
             VEC s0 = bc(0), s1 = s0, s2 = s0, s3 = s0, t0 = s0, t1 = s0, t2 = s0, t3 = s0;
             for (int e = 0; e < ne; e++) {
-                const REAL *x = Xi + (ent[e] / ld) * ld + i, *z = Z + (ent[e] % ld) * ld + j;
+                const REAL *x = Xi + ep[e] + i, *z = Z + eq[e] + j;
                 const VEC c0 = bc(x[0]), c1 = bc(x[1]), c2 = bc(x[2]), c3 = bc(x[3]), u = AT(z, 0);
                 s0 += c0 * u; s1 += c1 * u; s2 += c2 * u; s3 += c3 * u;
                 if (two) { const VEC v = AT(z, VL); t0 += c0 * v; t1 += c1 * v; t2 += c2 * v; t3 += c3 * v; }
@@ -76,7 +77,7 @@ static void FN(schur_block)(int n, int r, int ne, const int *ent, const REAL *Xi
     for (; i < n; i++)
         for (int j = j0; j < ld; j += VL) {
             VEC s0 = bc(0);
-            for (int e = 0; e < ne; e++) s0 += bc(Xi[(ent[e] / ld) * ld + i]) * AT(Z + (ent[e] % ld) * ld, j);
+            for (int e = 0; e < ne; e++) s0 += bc(Xi[ep[e] + i]) * AT(Z + eq[e], j);
             AT(T + i * ld, j) = s0;
         }
 }
@@ -199,8 +200,40 @@ static void FN(chol_solve_upper)(int m, int ld, const REAL *U, REAL *x) {
         x[i] = (x[i] - s - hsum(t) - hsum(u)) / r[i];
     }
 }
+/* Smallest eigenvalue of the tridiagonal matrix (d, e), known to lie in [lo, hi]: multisection on Sturm
+ * counts. Returns the lower end of the last bracket, STEP_TOL (relative) wide: a step length from it is
+ * at most that much too short and never too long. v: scratch. */
+static REAL FN(sturm_min)(int n, const REAL *d, const REAL *e, REAL *v, REAL lo, REAL hi) {
+    /* e2[i]: squared off-diagonals, never 0, so that no quotient below is 0 / 0 */
+    REAL *e2 = v;
+    for (int i = 0; i + 1 < n; i++) e2[i] = e[i] * e[i] + TINY;
+    VEC grid;
+    for (int i = 0; i < VL; i++) grid[i] = i + 1;
+    for (int it = 0; it < 24 && hi - lo > (REAL)STEP_TOL * (FABS(lo) + FABS(hi)) + TINY; it++) {
+        /* 8 points inside (lo, hi) at once: the negative pivots of S - x tell on which side of the
+         * smallest eigenvalue x lies. Divisions wait for each other along i only, not across points. */
+        const REAL w = (hi - lo) / 9;
+        VEC x[8 / VL], q[8 / VL];
+        __typeof__(x[0] < x[0]) neg[8 / VL];                      /* -1 where a pivot was negative */
+        for (int u = 0; u < 8 / VL; u++) {
+            x[u] = bc(lo) + bc(w) * (grid + bc((REAL)(u * VL)));
+            q[u] = bc(d[0]) - x[u];
+            neg[u] = q[u] < bc(0);
+        }
+        for (int i = 1; i < n; i++) for (int u = 0; u < 8 / VL; u++) {
+            q[u] = bc(d[i]) - x[u] - bc(e2[i - 1]) / q[u];
+            neg[u] |= q[u] < bc(0);
+        }
+        int below = 0;                                            /* points proven to lie below */
+        while (below < 8 && !neg[below / VL][below % VL]) below++;
+        if (below < 8) hi = x[below / VL][below % VL];
+        if (below) lo = x[(below - 1) / VL][(below - 1) % VL];
+        else if (!(w > 0)) break;
+    }
+    return lo;
+}
 /* Smallest eigenvalue of symmetric S (destroyed): Householder tridiagonalization, then
- * bisection on Sturm counts to a relative accuracy of 1e-5, which is all a step length needs. */
+ * sturm_min on the result, which stays in d and e. */
 static REAL FN(lam_min)(int n, REAL *S, REAL *v, REAL *p, REAL *d, REAL *e) {
     int ld = LDR(n);
     for (int k = 0; k + 2 < n; k++) {
@@ -238,17 +271,7 @@ static REAL FN(lam_min)(int n, REAL *S, REAL *v, REAL *p, REAL *d, REAL *e) {
         if (d[i] - r < lo) lo = d[i] - r;
         if (d[i] < hi) hi = d[i];
     }
-    for (int it = 0; it < 60 && hi - lo > 1e-5 * (FABS(lo) + FABS(hi)) + TINY; it++) {
-        REAL x = 0.5 * (lo + hi), q = d[0] - x;
-        int neg = q < 0;
-        for (int i = 1; i < n && !neg; i++) {
-            if (q == 0) q = TINY;
-            q = d[i] - x - e[i - 1] * e[i - 1] / q;
-            neg = q < 0;
-        }
-        if (neg) hi = x; else lo = x;
-    }
-    return lo;
+    return FN(sturm_min)(n, d, e, v, lo, hi);
 }
 
 
@@ -271,7 +294,10 @@ static int FN(iterate)(const job_t *J, inst_t *I, REAL *mat, REAL *M, REAL *vec,
          *LxiT = mats[13], *LziT = mats[14], *bZ = mats[15], *dX2 = mats[16], *dZ2 = mats[17], *F0 = mats[18];
     REAL *w = vecs[0], *y = vecs[1], *dy = vecs[2], *a = vecs[3], *by = vecs[4], *r = vecs[5], *t1 = vecs[6],
          *t2 = vecs[7], *t3 = vecs[8], *t4 = vecs[9], *dy2 = vecs[10], *h = vecs[11];
-    for (int e = 0; e < ptr[m]; e++) ent[e] = I->pi[e] * ld + I->pj[e];
+    for (int e = 0; e < ptr[m]; e++) {
+        ent[e] = I->pi[e] * ld + I->pj[e];
+        I->ep[e] = I->pi[e] * ld; I->eq[e] = I->pj[e] * ld;
+    }
     memset(F0, 0, sizeof(REAL) * sz);
     memset(Z, 0, sizeof(REAL) * sz);
     for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
@@ -311,7 +337,7 @@ static int FN(iterate)(const job_t *J, inst_t *I, REAL *mat, REAL *M, REAL *vec,
         for (int l = 0; l < m; l++) {
             /* Groups are numbered by their first row, and F_l is symmetric: every group k >= l lies
              * inside rows and columns >= first row of l, and only that part of T is computed. */
-            FN(schur_block)(n, I->first[l], ptr[l + 1] - ptr[l], ent + ptr[l], Xi, Z, T);
+            FN(schur_block)(n, I->first[l], ptr[l + 1] - ptr[l], I->ep + ptr[l], I->eq + ptr[l], Xi, Z, T);
             REAL *Ml = M + (size_t)l * mld;               /* row l holds column l of the lower part */
             for (int k = l; k < m; k++) {
                 REAL s = 0;

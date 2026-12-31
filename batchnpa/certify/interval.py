@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from ..builder.moment import MomentStructure
-from .bounds import _certify_chunk
+from .bounds import _certify_chunk, check_rows
 from .inner import certify_lower
 
 
@@ -18,6 +18,8 @@ def certify_interval(ms: MomentStructure, C: np.ndarray, w: np.ndarray, offset, 
     dual matrices Y. C and w may have a leading dimension of 1 (one objective, many masks).
     The LAPACK calls release the GIL, so threads are enough."""
     B = len(y)
+    if mask is None:                                        # masks are checked chunk by chunk
+        check_rows(ms)
     offset = np.broadcast_to(np.asarray(offset, dtype=np.float64), (B,))
     C = np.broadcast_to(C, (B,) + C.shape[-2:])
     w = np.broadcast_to(np.atleast_2d(w), (B, ms.G))
