@@ -17,8 +17,9 @@ upper - lower <= delta (L - L_min), compared with outward rounding (certify.deci
   search      a few random qutrit starts, then strategies of local dimension 8 and 12 grown from the I3322
               chain, and after sdp_3 more of both, up to dimension 40;
   sdp_3       certified level-3 bound (n = 88);
-  search+     the same with many more starts, and random starts in dimension 3 and 4;
-  sdp_124     certified bound at 3+AABB (n = 124), then the last searches once more.
+  sdp_124     certified bound at 3+AABB (n = 124);
+  search+     the same searches against that bound, with many more starts, and random starts in
+              dimension 3 and 4.
 
 ``--schedule round1`` is the pipeline of the first million-row runs (no closed form, random starts in
 dimension 3 and 4 before n = 52, no chains), ``--no-closed-form`` only removes that stage.
@@ -233,10 +234,9 @@ class Pipeline:
             i = self.chains(i, "search", SCHEDULE[:1])
             i = self.random_starts(i, "search", QUTRITS, 3)
             i = self.chains(i, "search", SCHEDULE[1:])
-            i = self.chains(i, "search+", LONG)
-            i = self.random_starts(i, "search+", MIXED, 4)
-            i = self.sdp(i, "sdp_124")
+            i = self.sdp(i, "sdp_124")                       # the bound costs less than a long search
             i = self.chains(i, "search+", SCHEDULE + LONG)
+            i = self.random_starts(i, "search+", MIXED, 4)
         else:
             i = self.sdp(i, "sdp_3")
         i = self.random_starts(i, "seesaw++", LAST, 3)
