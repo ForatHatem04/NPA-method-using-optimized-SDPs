@@ -99,6 +99,9 @@ class BatchedADMM:
         self.fused_active = None  # for "-fused" projections: True if the Pallas kernel is used
         self._extra_compile_s = 0.0
         self._cert_ctx = None  # set by solve() while the certified-bound check is active
+        self._masked = False   # set by solve(): masked runs use their own compiled kernels
+        if st.mask_average not in ("inside", "all"):
+            raise ValueError(f"mask_average must be 'inside' or 'all', got {st.mask_average!r}")
         self.uses_fallback = st.fallback_after is not None
         self.uses_ipm = self.uses_fallback and st.rescue != "eigh"
         self._ipm_pool = None
@@ -142,17 +145,56 @@ class BatchedADMM:
         one = jnp.asarray(1.0, dt)
         alpha = st.relax
 
+        def make_masked(proj_psd):
+            """X-step, PSD step and residual norms for masked data (C, m): the cone is
+            K_S = {Z : Z_SS PSD}, entries outside S x S are free. With M = m m^T,
+            Pi_K(V) = M * Pi_PSD(M * V) + (1 - M) * V; the second mask matters for the
+            polynomial projection, whose p(0) need not be 0."""
+            inside = st.mask_average == "inside"
+
+            def split(data):
+                C, m = data
+                M = m[:, :, None] & m[:, None, :]
+                B = C.shape[0]
+                cnt = jax.ops.segment_sum(M.reshape(B, n * n).astype(dt).T, cls_flat,
+                                          num_segments=G).T
+                return C, M, jnp.maximum(cnt, 1)
+
+            def affine(V, M, cnt):
+                if not inside:
+                    return proj_affine(V)
+                B = V.shape[0]
+                sums = jax.ops.segment_sum(jnp.where(M, V, 0).reshape(B, n * n).T, cls_flat,
+                                           num_segments=G).T
+                means = jnp.where(fixed_mask, fixed_vals, sums / cnt)
+                return jnp.where(M, means[:, cls_flat].reshape(B, n, n), 0)
+
+            def psd(V, M):
+                return jnp.where(M, proj_psd(jnp.where(M, V, 0)), 0 if inside else V)
+
+            return split, affine, psd, lambda A, M: fro(jnp.where(M, A, 0))
+
         def make_chunk(proj_psd):
-            def chunk(state, C):
+            m_split, m_affine, m_psd, m_fro = make_masked(proj_psd)
+
+            def chunk(state, data):
+                masked = isinstance(data, tuple)
+                if masked:
+                    C, M, cnt = m_split(data)
+                    affine, psd = (lambda V: m_affine(V, M, cnt)), (lambda V: m_psd(V, M))
+                    nrm = lambda A: m_fro(A, M)
+                else:
+                    C, affine, psd, nrm = data, proj_affine, proj_psd, fro
+
                 def body(_, s_):
                     X, Z, U, rho, done, iters, r, s = s_
                     rho3 = rho[:, None, None]
-                    Xn = proj_affine(Z - U + C / rho3)
+                    Xn = affine(Z - U + C / rho3)
                     Xh = Xn if alpha == 1.0 else alpha * Xn + (1.0 - alpha) * Z
-                    Zn = proj_psd(Xh + U)
+                    Zn = psd(Xh + U)
                     Un = U + Xh - Zn
-                    rn = fro(Xn - Zn) / jnp.maximum(one, jnp.maximum(fro(Xn), fro(Zn)))
-                    sn = rho * fro(Zn - Z) / jnp.maximum(one, rho * fro(Un))
+                    rn = nrm(Xn - Zn) / jnp.maximum(one, jnp.maximum(nrm(Xn), nrm(Zn)))
+                    sn = rho * nrm(Zn - Z) / jnp.maximum(one, rho * nrm(Un))
                     keep = done[:, None, None]
                     return (jnp.where(keep, X, Xn), jnp.where(keep, Z, Zn), jnp.where(keep, U, Un),
                             rho, done, iters + (~done).astype(jnp.int32),
@@ -175,6 +217,7 @@ class BatchedADMM:
             if self.devices:
                 from jax.sharding import PartitionSpec as P
                 spec = tuple(P("b") for _ in range(8))  # every state array is slot-leading
+                # P("b") is a prefix: it covers C alone and the masked pair (C, m)
                 chunk_fn = jax.shard_map(chunk_fn, mesh=self._mesh, in_specs=(spec, P("b")),
                                          out_specs=spec, check_vma=False)
             # No donation: the previous state must stay readable while the next chunk runs
@@ -192,7 +235,8 @@ class BatchedADMM:
             return ((jnp.where(m3, Xi, X), jnp.where(m3, Zi, Z), jnp.where(m3, Ui, U),
                      jnp.where(new, rhoi, rho), jnp.where(new, False, done | empty),
                      jnp.where(new, itersi, iters), jnp.where(new, inf, r), jnp.where(new, inf, s)),
-                    jnp.where(m3, Cnew, C))
+                    jax.tree.map(lambda a, b: jnp.where(new.reshape((-1,) + (1,) * (b.ndim - 1)),
+                                                        a, b), Cnew, C))
 
         want_z = self.uses_fallback or st.repack
 
@@ -267,12 +311,12 @@ class BatchedADMM:
         t0 = time.perf_counter()
         self.compile(B)
         P = self.padded_size(B)
-        K = self._compiled[P]
+        K = self._compiled[P, self._masked]
         n, dt = self.ms.n, self.dtype
         state = self._zero_state(P)
-        Cd = self._put(np.zeros((P, n, n), dt))
+        Cd = self._zero_data(P)
         mask = self._put(np.zeros(P, bool))
-        z = self._put(np.zeros((P, n, n), dt))
+        z = self._zero_data(P)
         state, Cd = K["refill"](state, Cd, mask, mask, z, self._put(np.zeros((P, n, n), dt)),
                                 self._put(np.zeros((P, n, n), dt)), self._put(np.zeros((P, n, n), dt)),
                                 self._put(np.full(P, self.settings.rho0, dt)), self._put(np.zeros(P, np.int32)))
@@ -299,7 +343,7 @@ class BatchedADMM:
         XLA counts a loop body once, so these are per ADMM iteration over all P slots.
         Custom calls (e.g. cuSOLVER eigh) may count as zero FLOPs."""
         self.compile(B)
-        return self._compiled[self.padded_size(B)].get("cost")
+        return self._compiled[self.padded_size(B), self._masked].get("cost")
 
     def _zero_state(self, P: int):
         n, dt = self.ms.n, self.dtype
@@ -309,21 +353,28 @@ class BatchedADMM:
             np.full((P,), self.settings.rho0, dt), np.ones((P,), bool), np.zeros((P,), np.int32),
             np.full((P,), np.inf, dt), np.full((P,), np.inf, dt)))
 
+    def _zero_data(self, P: int):
+        """Per-slot problem data: C, or (C, row mask) for a masked run."""
+        n = self.ms.n
+        C = self._put(np.zeros((P, n, n), self.dtype))
+        return (C, self._put(np.zeros((P, n), bool))) if self._masked else C
+
     def compile(self, B: int) -> float:
         """Ahead-of-time compile the kernels for a batch of B; returns compile seconds."""
         return self._compile_P(self.padded_size(B))
 
     def _compile_P(self, P: int) -> float:
-        if P in self._compiled:
+        if (P, self._masked) in self._compiled:
             return 0.0
         t0 = time.perf_counter()
         n, dt = self.ms.n, self.dtype
         sds = lambda shape, d: jax.ShapeDtypeStruct(shape, d, sharding=self._sharding)
         state = tuple(sds(a.shape, a.dtype) for a in self._zero_state(P))
-        C = sds((P, n, n), dt)
+        A = sds((P, n, n), dt)
+        C = (A, sds((P, n), jnp.bool_)) if self._masked else A
         mask = sds((P,), jnp.bool_)
         kernels = {"chunk": self._chunk.lower(state, C).compile(),
-                   "refill": self._refill.lower(state, C, mask, mask, C, C, C, C,
+                   "refill": self._refill.lower(state, C, mask, mask, C, A, A, A,
                                                 sds((P,), dt), sds((P,), jnp.int32)).compile()}
         if self._warm is not None:
             kernels["warm"] = self._warm.lower(state, C).compile()
@@ -336,12 +387,13 @@ class BatchedADMM:
                                "bytes": float(ca.get("bytes accessed", 0.0))}
         except Exception:
             kernels["cost"] = None
-        self._compiled[P] = kernels
+        self._compiled[P, self._masked] = kernels
         return time.perf_counter() - t0
 
     # ------------------------------------------------------------------
     def _run(self, Cs: np.ndarray, init: dict | None = None, on_harvest=None,
-             P: int | None = None, gids: np.ndarray | None = None) -> dict:
+             P: int | None = None, gids: np.ndarray | None = None,
+             mask: np.ndarray | None = None) -> dict:
         """Solve scaled objectives Cs (N, n, n) with compaction; return per-instance arrays.
 
         One chunk is always in flight: chunk k+1 is dispatched before the host reads
@@ -350,12 +402,13 @@ class BatchedADMM:
         slots are copied to the host. on_harvest(ids, out) is called for each set of
         harvested instances (used to overlap certification with solving).
         gids: global instance ids of Cs (for the certified-bound check).
+        mask: (N, n) row masks (masked runs); a mask travels with its instance.
         """
         st, n, dt = self.settings, self.ms.n, self.dtype
         N = Cs.shape[0]
         P = P or self.padded_size(N)
         self._extra_compile_s += self._compile_P(P)  # no-op if precompiled (warmup)
-        K = self._compiled[P]
+        K = self._compiled[P, self._masked]
         want_z = self.uses_fallback or st.repack
         out = {"X": np.empty((N, n, n), dt), "Z": np.empty((N, n, n), dt) if want_z else None,
                "U": np.empty((N, n, n), dt), "rho": np.empty(N, dt), "iters": np.empty(N, np.int64),
@@ -393,8 +446,13 @@ class BatchedADMM:
             arrs[0][new_slots] = Cs[ids]
             for a, v in zip(arrs[1:], inits(ids)):
                 a[new_slots] = v
-            return K["refill"](state, Cd, self._put(new), self._put(empty),
-                               *(self._put(a) for a in arrs))
+            data = self._put(arrs[0])
+            if self._masked:
+                m = np.zeros((P, n), bool)
+                m[new_slots] = mask[ids]
+                data = (data, self._put(m))
+            return K["refill"](state, Cd, self._put(new), self._put(empty), data,
+                               *(self._put(a) for a in arrs[1:]))
 
         def harvest(state, which):
             sl = np.flatnonzero(which)
@@ -415,7 +473,7 @@ class BatchedADMM:
                 on_harvest(ids, out)
 
         state = self._zero_state(P)
-        Cd = self._put(np.zeros((P, n, n), dt))
+        Cd = self._zero_data(P)
         first = np.arange(min(P, N))
         state, Cd = fill(state, Cd, first, first, np.zeros(P, bool))
         slot[first] = first
@@ -519,10 +577,10 @@ class BatchedADMM:
         out["refills"], out["chunks"], out["slots"] = refills, chunks, P
         return out
 
-    def _run_repacking(self, Cs, init, on_harvest, gids=None):
+    def _run_repacking(self, Cs, init, on_harvest, gids=None, mask=None):
         """_run, then keep finishing re-packed tail instances in smaller batches."""
         gids = np.arange(Cs.shape[0]) if gids is None else gids
-        out = self._run(Cs, init, on_harvest, gids=gids)
+        out = self._run(Cs, init, on_harvest, gids=gids, mask=mask)
         out["repacks"] = 0
         pend = out["pending"]
         keys = ("X", "Z", "U", "rho", "iters", "r", "s")
@@ -539,7 +597,8 @@ class BatchedADMM:
                 if on_harvest is not None:
                     on_harvest(g, out)
 
-            sub = self._run(Cs[pend], sub_init, hook, P=self._tail_size(pend.size), gids=gids[pend])
+            sub = self._run(Cs[pend], sub_init, hook, P=self._tail_size(pend.size), gids=gids[pend],
+                            mask=None if mask is None else mask[pend])
             out["repacks"] += 1
             out["chunks"] += sub["chunks"]
             pend = pend[sub["pending"]]
@@ -551,16 +610,32 @@ class BatchedADMM:
             return jax.device_put(x, NamedSharding(self._mesh, P()))
         return self._put(x)
 
-    def solve(self, C, offset=None, on_final=None, target=None) -> ADMMResult:
+    def solve(self, C, offset=None, on_final=None, target=None, mask=None) -> ADMMResult:
         """Solve a batch. on_final(ids, Y, C_ids, offset_ids), if given, is called as soon
         as instances are final (converged, or out of iterations with no fallback left),
         with their FP64 dual matrices Y = scale * rho * U; see solve_certify.
 
         target: optional (B,) array; with settings.cert_every, an instance stops as soon
-        as its certified bound is <= target (e.g. the census threshold L + delta)."""
+        as its certified bound is <= target (e.g. the census threshold L + delta).
+
+        mask: optional (B, n) bool array: instance i solves the relaxation restricted to
+        the rows S_i = {j : mask[i, j]} (builder.masks), all in this template. None keeps
+        the unmasked kernels. With mask_average="inside" (default) X, Z and U are zero
+        outside S x S; certify with certify_batch(..., mask=mask)."""
         st = self.settings
         C_np = np.asarray(C, dtype=np.float64)
         B = C_np.shape[0]
+        C_cert = C_np                 # the certificate always uses the given matrices
+        self._masked = mask is not None
+        if self._masked:
+            from ..builder.masks import restrict_objective
+            mask = np.asarray(mask, dtype=bool)
+            if mask.shape != (B, self.ms.n):
+                raise ValueError(f"mask must have shape {(B, self.ms.n)}, got {mask.shape}")
+            if self.uses_ipm:
+                raise ValueError("masked batches need rescue='eigh' (or fallback_after=None)")
+            if st.mask_average == "inside":
+                C_np = restrict_objective(self.ms, C_np, mask)
         offset = np.zeros(B) if offset is None else np.asarray(offset, dtype=np.float64)
         scale = objective_scale(C_np, st.scale_objective)
         Cs = (C_np / scale[:, None, None]).astype(self.dtype)
@@ -571,7 +646,7 @@ class BatchedADMM:
                 return
             Y = ((scale[ids_global] * out["rho"][local_ids].astype(np.float64))[:, None, None]
                  * out["U"][local_ids].astype(np.float64))
-            on_final(ids_global, Y, C_np[ids_global], offset[ids_global])
+            on_final(ids_global, Y, C_cert[ids_global], offset[ids_global])
 
         def needs_rescue(out, ids):
             conv = (out["r"][ids] <= st.tol) & (out["s"][ids] <= st.tol)
@@ -606,11 +681,11 @@ class BatchedADMM:
             pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1))
             tgt = None if target is None else np.asarray(target, dtype=np.float64)
             self._cert_ctx = {"pool": pool,
-                              "check": self._make_cert_check(C_np, offset, scale, tgt)}
+                              "check": self._make_cert_check(C_np, offset, scale, tgt, mask)}
         t0 = time.perf_counter()
         self._extra_compile_s = 0.0
         try:
-            out = self._run_repacking(Cs, None, hook_main)
+            out = self._run_repacking(Cs, None, hook_main, mask=mask)
             conv = (out["r"] <= st.tol) & (out["s"] <= st.tol)
             evicted = np.zeros(B, bool)
             rescue_s, rescue_failed = 0.0, 0
@@ -653,13 +728,14 @@ class BatchedADMM:
                     init["iters"][bad] = 0
                     rescue = self._rescue_solver()
                     rescue._cert_ctx = self._cert_ctx
+                    rescue._masked = self._masked
                     c_s = rescue.compile(len(ev))
                     compile_time += c_s
                     t0 += c_s  # keep compilation out of the solve time
                     t1 = time.perf_counter()
                     rescue._extra_compile_s = 0.0
                     sub = rescue._run_repacking(Cs[ev], init, lambda ids, o: emit(ev[ids], o, ids),
-                                                gids=ev)
+                                                gids=ev, mask=None if mask is None else mask[ev])
                     compile_time += rescue._extra_compile_s
                     t0 += rescue._extra_compile_s
                     rescue_s = time.perf_counter() - t1
@@ -700,7 +776,7 @@ class BatchedADMM:
                                 "device": str(jax.devices()[0] if self.device is None else self.device),
                                 "n_devices": self.ndev})
 
-    def _make_cert_check(self, C_np, offset, scale, target):
+    def _make_cert_check(self, C_np, offset, scale, target, mask=None):
         """Host-side check for the certified-bound early stop: given global ids and the
         gathered (X, U, rho, r) of active slots, return a bool mask of instances to stop."""
         from ..certify.bounds import _certify_chunk
@@ -708,7 +784,8 @@ class BatchedADMM:
 
         def check(g, X, U, rho, r):
             Y = (scale[g] * rho.astype(np.float64))[:, None, None] * U.astype(np.float64)
-            bound = _certify_chunk(self.ms, C_np[g], offset[g], Y)["bound"]
+            bound = _certify_chunk(self.ms, C_np[g], offset[g], Y,
+                                   None if mask is None else mask[g])["bound"]
             stop = np.zeros(len(g), bool)
             if target is not None:
                 stop |= bound <= target[g]
@@ -718,7 +795,7 @@ class BatchedADMM:
             return stop & np.isfinite(bound)
         return check
 
-    def solve_certify(self, C, offset=None, workers: int | None = None, target=None):
+    def solve_certify(self, C, offset=None, workers: int | None = None, target=None, mask=None):
         """Solve and certify with overlap: final instances are certified on CPU threads
         while the device keeps solving the rest (pipelining).
 
@@ -731,6 +808,7 @@ class BatchedADMM:
         from ..certify.bounds import _certify_chunk
 
         B = np.asarray(C).shape[0]
+        mask = None if mask is None else np.asarray(mask, dtype=bool)
         keys = ("bound", "dual_value", "lam_max", "eq_residual", "correction", "ok")
         cert = {k: np.full(B, np.nan) for k in keys}
         cert["ok"] = np.zeros(B, bool)
@@ -738,13 +816,13 @@ class BatchedADMM:
         futures = []
 
         def job(ids, Y, Cb, offb):
-            r = _certify_chunk(self.ms, Cb, offb, Y)
+            r = _certify_chunk(self.ms, Cb, offb, Y, None if mask is None else mask[ids])
             for k in keys:
                 cert[k][ids] = r[k]
 
         t0 = time.perf_counter()
         res = self.solve(C, offset, on_final=lambda *a: futures.append(pool.submit(job, *a)),
-                         target=target)
+                         target=target, mask=mask)
         t1 = time.perf_counter()
         for f in futures:
             f.result()

@@ -20,9 +20,9 @@ Moment bounds (|y_k| <= 1 and X_ii <= 1). This package indexes the matrix by pro
 *projectors*, so the diagonal is not constant: X_ii <= 1, not = 1. For a quantum moment
 matrix this is immediate (every moment is the expectation of a product of projectors).
 It also holds for every feasible point of the relaxation itself, provided S contains the
-identity and is closed under dropping the first letter of a word (true for every NPA
-level and checked by builder.masks). Proof: let w = l v be in S with l a projector and
-v in S. The entries (v, w) and (w, w) are <v^dag l v> and <v^dag l l v>, which reduce to
+identity and is closed under dropping the first letter of one party from a word (true for
+every NPA level; builder.masks.suffix_closed checks it). Proof: let w = l v be in S with l
+a projector and v in S (A and B letters commute, so l may be either party's first letter). The entries (v, w) and (w, w) are <v^dag l v> and <v^dag l l v>, which reduce to
 the same word, so they are one group and X_vw = X_ww. X_SS is PSD, so the 2 x 2 minor on
 {v, w} gives X_ww^2 = X_vw^2 <= X_vv X_ww, hence X_ww <= X_vv, and by induction on the
 length X_ww <= X_11 = 1. The minor on {i, j} then gives |X_ij| <= sqrt(X_ii X_jj) <= 1.
