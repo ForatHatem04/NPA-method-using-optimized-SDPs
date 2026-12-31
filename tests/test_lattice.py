@@ -8,7 +8,7 @@ import pytest
 from batchnpa.builder import (I3322_SCENARIO, build_moment_structure, i3322, level_mask,
                               masks_from_bits)
 from batchnpa.lattice.analyze import best_per_k, full_table, subset_min, superset_max, thresholds
-from batchnpa.lattice.small_sdp import SubsetSolver
+from batchnpa.lattice.small_sdp import IPMSubsets, SubsetSolver
 from batchnpa.lattice.symmetry import (apply_action, canonical, orbit_table, popcount, row_action,
                                        stabilizer)
 
@@ -34,21 +34,25 @@ def test_orbits(setup):
 
 
 def test_value_is_constant_on_orbits_and_monotone(setup):
+    """Both solvers: intervals of one orbit overlap, and adding a row cannot raise the value.
+    Validity is strict; tightness is only asked of our own solver (Clarabel's last digits
+    depend on the platform)."""
     ms, _, perms, _ = setup
-    S = SubsetSolver(ms, i3322())
     b = np.array([0b000001000011000110011], dtype=np.uint32)
     images = np.unique([apply_action(p, b)[0] for p in perms])
     assert len(images) > 1
-    r = S.solve(masks_from_bits(ms, images))
-    assert (r["lower"] <= r["upper"]).all()
-    assert r["lower"].max() <= r["upper"].min() and (r["upper"] - r["lower"]).max() < 1e-5
-    more = S.solve(masks_from_bits(ms, images[:1] | np.uint32(1 << 20)))
-    assert more["lower"][0] <= r["upper"][0]
+    lo, up = [], []
+    for S in (SubsetSolver(ms, i3322()), IPMSubsets(ms, i3322(), 1e-9)):
+        r = S.solve(masks_from_bits(ms, images))
+        lo, up = np.append(lo, r["lower"]), np.append(up, r["upper"])
+        more = S.solve(masks_from_bits(ms, images[:1] | np.uint32(1 << 20)))
+        assert more["lower"][0] <= r["upper"].min()
+    assert lo.max() <= up.min() and (r["upper"] - r["lower"]).max() < 1e-6
 
 
 def test_named_levels(setup):
     ms = setup[0]
-    r = SubsetSolver(ms, i3322()).solve(np.stack([level_mask(ms, x) for x in ("1", "1+AB", "2")]))
+    r = IPMSubsets(ms, i3322()).solve(np.stack([level_mask(ms, x) for x in ("1", "1+AB", "2")]))
     for v, lo, up in zip((0.375, 0.2514709, 0.2509397), r["lower"], r["upper"]):
         assert lo - 1e-7 <= v <= up + 1e-7
 
@@ -85,7 +89,6 @@ def test_saturation_in_exact_arithmetic(setup):
     k = 8 (reported in arXiv:2607.14755) and not k = 15; k = 16 does, to 1e-7."""
     from fractions import Fraction
     from batchnpa.lattice.exact import lower_bound, positive_definite, upper_bound
-    from batchnpa.lattice.small_sdp import IPMSubsets
     assert positive_definite([[Fraction(2), Fraction(1)], [Fraction(1), Fraction(1)]])
     assert not positive_definite([[Fraction(1), Fraction(1)], [Fraction(1), Fraction(1)]])
     ms = setup[0]
