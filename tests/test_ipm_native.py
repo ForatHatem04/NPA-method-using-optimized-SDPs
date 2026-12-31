@@ -128,3 +128,23 @@ def test_mixed_precision_reaches_the_fp64_result(level):
     _, u, t, _ = solve(ms, cg, target=target)
     hit = t.meta["target_reached"]
     assert np.array_equal(hit, up <= target) and (u[hit] <= target[hit]).all()
+
+
+def test_row_order_does_not_change_the_answer():
+    """The Schur matrix is built from trailing blocks that depend on the row order; any order must
+    give the same iterates up to rounding, with and without masks."""
+    from batchnpa.solvers.ipm_native import NativeIPM
+    ms = build_moment_structure(I3322_SCENARIO, "2")
+    cg = random_batch(I3322_SCENARIO, 40, seed_base=11)
+    C, off = objective_matrices(ms, cg)
+    s = NativeIPM(ms, 1e-9)
+    assert sorted(s.order) == list(range(ms.n))
+    rng = np.random.default_rng(0)
+    M = np.stack([level_mask(ms, ["2", "1+AB", "1"][k % 3]) for k in range(40)])
+    for mask in (None, M):
+        s.order = np.arange(ms.n, dtype=np.int32)
+        ref = s.solve(C, off, mask)
+        for _ in range(3):
+            s.order = rng.permutation(ms.n).astype(np.int32)
+            r = s.solve(C, off, mask)
+            assert r.converged.all() and np.abs(r.value - ref.value).max() < 1e-7

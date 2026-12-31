@@ -10,10 +10,12 @@ others. Solvers:
   ipm-jax    the same method in JAX on the default device (use this on a GPU)
   admm       our batched ADMM (FP32, tol 1e-5, compaction, --cores JAX devices), as in sweep
   clarabel   Clarabel called directly on the small moment-form SDP, one process per core
+             (its setup, like MOSEK's model, is built once per process and then updated)
   clarabel-cvxpy   Clarabel through CVXPY, the reference path used in earlier tables
-  mosek      MOSEK's task API on the same moment-form SDP, one process per core (needs a
+  mosek      MOSEK's task API on the dual form it recommends, one process per core (needs a
              licence; skipped without one). bench.mosek_check compares values without a
              licence, through MOSEK's public demo server
+  mosek-moment   MOSEK on the moment form (more equations, slower)
 
 Every solver's dual matrix goes through the same certificate, and that time is included.
 Reported: bounds/s over all cores, and the certified excess (bound minus the best proven
@@ -71,41 +73,80 @@ def _init(kind, level, tol):
 
 
 def _clarabel(ms, w):
+    """One solver per process: only the objective changes, so its setup is done once."""
     import clarabel
     import scipy.sparse as sp
     i, j, g, free, ids, col = (_B[k] for k in ("i", "j", "g", "free", "ids", "col"))
-    if "A" not in _B:
+    if "solver" not in _B:
         s = np.where(i == j, 1.0, np.sqrt(2.0))
-        _B["A"] = sp.csc_matrix((-s[free], (np.flatnonzero(free), col)), (len(g), len(ids)))
-        _B["b"] = np.where(free, 0.0, s * ms.fixed_vals[g])
-        _B["P"] = sp.csc_matrix((len(ids), len(ids)))
-    st = clarabel.DefaultSettings()
-    st.verbose, st.max_threads = False, 1
-    st.tol_gap_abs = st.tol_gap_rel = st.tol_feas = _B["tol"]
-    r = clarabel.DefaultSolver(_B["P"], -w[ids], _B["A"], _B["b"], [clarabel.PSDTriangleConeT(ms.n)], st).solve()
-    z = np.asarray(r.z) / np.where(i == j, 1.0, np.sqrt(2.0))
+        A = sp.csc_matrix((-s[free], (np.flatnonzero(free), col)), (len(g), len(ids)))
+        st = clarabel.DefaultSettings()
+        st.verbose, st.max_threads, st.presolve_enable = False, 1, False      # updates need no presolve
+        st.tol_gap_abs = st.tol_gap_rel = st.tol_feas = _B["tol"]
+        _B["solver"] = clarabel.DefaultSolver(sp.csc_matrix((len(ids), len(ids))), -w[ids], A,
+                                              np.where(free, 0.0, s * ms.fixed_vals[g]),
+                                              [clarabel.PSDTriangleConeT(ms.n)], st)
+    _B["solver"].update(q=-w[ids])
+    z = np.asarray(_B["solver"].solve().z) / np.where(i == j, 1.0, np.sqrt(2.0))
     Y = np.empty((ms.n, ms.n))
     Y[i, j] = Y[j, i] = -z
     return Y
 
 
-def _mosek(ms, w):
-    """max w.y s.t. F0 + sum y_k F_k = X PSD, X a bar variable, y free."""
+def _mosek_task(build):
+    """The process's MOSEK task, built once; later instances only change its data."""
     import mosek
-    i, j, g, free, ids, col = (_B[k] for k in ("i", "j", "g", "free", "ids", "col"))
-    if "env" not in _B:
+    if "task" not in _B:
         _B["env"] = mosek.Env()
-    with _B["env"].Task() as t:
+        t = _B["env"].Task()
         if os.environ.get("BATCHNPA_MOSEK_SERVER"):    # solve remotely: checks values, not timings
             t.putoptserverhost(os.environ["BATCHNPA_MOSEK_SERVER"])
         t.putintparam(mosek.iparam.num_threads, 1)
         for q in (mosek.dparam.intpnt_co_tol_rel_gap, mosek.dparam.intpnt_co_tol_pfeas,
                   mosek.dparam.intpnt_co_tol_dfeas):
             t.putdouparam(q, _B["tol"])
-        m, K = len(ids), len(g)
+        build(t)
+        _B["task"] = t
+    return _B["task"]
+
+
+def _mosek(ms, w):
+    """min <F0, Z> s.t. <F_k, Z> = -w_k, Z PSD: one equation per free moment.
+
+    This is the form MOSEK's modeling cookbook recommends for linear matrix inequalities (section 7,
+    "dualize"), and the faster one here.
+    """
+    import mosek
+    i, j, g, free, ids, col = (_B[k] for k in ("i", "j", "g", "free", "ids", "col"))
+    m, n = len(ids), ms.n
+
+    def build(t):
+        t.appendcons(m)
+        t.appendbarvars([n])
+        f0 = ~free & (ms.fixed_vals[g] != 0)
+        t.putbarcblocktriplet([0] * int(f0.sum()), j[f0].tolist(), i[f0].tolist(), ms.fixed_vals[g[f0]].tolist())
+        t.putbarablocktriplet(col.tolist(), [0] * len(col), j[free].tolist(), i[free].tolist(), [1.0] * len(col))
+        t.putobjsense(mosek.objsense.minimize)
+    t = _mosek_task(build)
+    b = (-w[ids]).tolist()
+    t.putconboundlist(range(m), [mosek.boundkey.fx] * m, b, b)
+    t.optimize()
+    z = np.array(t.getbarxj(mosek.soltype.itr, 0))      # lower triangle, column by column
+    Y = np.empty((n, n))
+    q, p = np.triu_indices(n)                           # column q, row p >= q
+    Y[p, q] = Y[q, p] = -z
+    return Y
+
+
+def _mosek_moment(ms, w):
+    """max w.y s.t. F0 + sum y_k F_k = X PSD, X a bar variable, y free: n(n+1)/2 equations."""
+    import mosek
+    i, j, g, free, ids, col = (_B[k] for k in ("i", "j", "g", "free", "ids", "col"))
+    m, K = len(ids), len(g)
+
+    def build(t):
         t.appendvars(m)
         t.putvarboundsliceconst(0, m, mosek.boundkey.fr, 0.0, 0.0)
-        t.putclist(range(m), w[ids].tolist())
         t.appendbarvars([ms.n])
         t.appendcons(K)
         b = np.where(free, 0.0, ms.fixed_vals[g])
@@ -115,8 +156,10 @@ def _mosek(ms, w):
         t.putbarablocktriplet(range(K), [0] * K, j.tolist(), i.tolist(),
                               np.where(i == j, 1.0, 0.5).tolist())
         t.putobjsense(mosek.objsense.maximize)
-        t.optimize()
-        u = np.array(t.gety(mosek.soltype.itr))
+    t = _mosek_task(build)
+    t.putclist(range(m), w[ids].tolist())
+    t.optimize()
+    u = np.array(t.gety(mosek.soltype.itr))
     # dual feasibility for a maximization: Z = sum_t u_t A_t is PSD and <F_k, Z> = -w_k; Y = -Z
     Y = np.zeros((ms.n, ms.n))
     Y[i, j] = Y[j, i] = -np.where(i == j, 1.0, 0.5) * u
@@ -145,7 +188,7 @@ def _work(job):
         Y = np.stack([r[6] if r[6] is not None else np.full((ms.n, ms.n), np.nan) for r in rows])
     else:
         w = cg @ cg_group_map(ms)
-        f = _clarabel if kind == "clarabel" else _mosek
+        f = {"clarabel": _clarabel, "mosek": _mosek, "mosek-moment": _mosek_moment}[kind]
         Y = np.stack([f(ms, v) for v in w])
     return lower, certify_batch(ms, C, off, Y, workers=1)["bound"]
 
@@ -197,7 +240,7 @@ def ipm_jax(level, cg, tol):
         r = s.solve(C, off)
         up = certify_batch(ms, C, off, r.Y, chunk=64)["bound"]
         walls.append(time.perf_counter() - t0)
-    return up, float(np.median(walls))
+    return up, float(np.median(walls)), r.solve_time
 
 
 def _device(kinds):
@@ -255,9 +298,9 @@ def main(argv=None):
     p.add_argument("--label", default="cpu")
     args = p.parse_args(argv)
     kinds = args.solvers.split(",")
-    if "mosek" in kinds and not _mosek_available():
+    if any(k.startswith("mosek") for k in kinds) and not _mosek_available():
         print("# MOSEK: not installed or no licence, skipped", flush=True)
-        kinds.remove("mosek")
+        kinds = [k for k in kinds if not k.startswith("mosek")]
     if "admm" in kinds or "ipm-jax" in kinds:
         from ..parallel.devices import configure_cpu_devices
         if "admm" in kinds:
@@ -285,7 +328,8 @@ def main(argv=None):
             elif kind == "native":
                 up, wall = native(level, cg, args)
             elif kind == "ipm-jax":
-                up, wall = ipm_jax(level, cg, args.tol)
+                up, wall, solve = ipm_jax(level, cg, args.tol)
+                extra["solves_per_s"] = B / solve                # without the certificate, which runs on the host
             else:
                 chunk = max(1, min(32, B // (4 * args.cores)))
                 _, up, wall = pooled(kind, level, cg, args.cores, args.tol, chunk)

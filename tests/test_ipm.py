@@ -111,9 +111,10 @@ def test_jax_backend_matches():
     cg = np.concatenate([i3322()[None], random_batch(I3322_SCENARIO, 8, seed_base=3)])
     M = np.stack([level_mask(ms, ["2", "1+AB", "1"][k % 3]) for k in range(9)])
     C, off = objective_matrices(ms, cg)
-    s = BatchedIPMJax(ms, 1e-9, batch=4)                 # last call padded
-    for mask in (None, M):
+    for mask, gap in ((None, 0.0), (M, 0.0), (None, 1e-2), (M, 1e-2)):      # FP64 only, FP32 first
+        s = BatchedIPMJax(ms, 1e-9, batch=4, single_gap=gap)            # last call padded
         r = s.solve(C, off, mask)
+        assert (r.meta["iters_fp32"] > 0).all() == (gap > 0)
         up = certify_batch(ms, C, off, r.Y, mask=mask)["bound"]
         lo = certify_lower(ms, cg @ cg_group_map(ms), off, r.y, s.G0, s.mu0, mask)
         a, b, q = intervals(ms, cg, mask=mask)
@@ -132,11 +133,12 @@ def test_jax_backend_is_robust_and_stops_at_a_target():
     ms = build_moment_structure(I3322_SCENARIO, "1+AB")
     cg = random_batch(I3322_SCENARIO, 300, seed_base=1)
     C, off = objective_matrices(ms, cg)
-    s = BatchedIPMJax(ms, 1e-8)
-    r = s.solve(C, off)
-    up = certify_batch(ms, C, off, r.Y)["bound"]
-    lo = certify_lower(ms, cg @ cg_group_map(ms), off, r.y, s.G0, s.mu0)
-    assert (lo <= up).all() and (up - lo).max() < 1e-5
+    for gap in (0.0, 1e-2):
+        s = BatchedIPMJax(ms, 1e-8, single_gap=gap)
+        r = s.solve(C, off)
+        up = certify_batch(ms, C, off, r.Y)["bound"]
+        lo = certify_lower(ms, cg @ cg_group_map(ms), off, r.y, s.G0, s.mu0)
+        assert r.converged.all() and (lo <= up).all() and (up - lo).max() < 1e-5
     v = cg @ deterministic_points(I3322_SCENARIO).T
     target = v.max(1) + 1e-4 * (v.max(1) - v.min(1))
     q = s.solve(C, off, target=target)

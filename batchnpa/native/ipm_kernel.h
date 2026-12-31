@@ -22,11 +22,63 @@ static inline void FN(row_axpys)(int lo, int hi, int w, const REAL *a, const REA
         for (int j = 0; j < w; j += VL) AT(c, j) += a0 * AT(b0, j);
     }
 }
+/* C = A B, four rows by two vectors at a time with the sums kept in registers */
 static void FN(mm)(int n, int shape, const REAL *A, const REAL *B, REAL *C) {
-    int ld = LDR(n);
-    memset(C, 0, sizeof(REAL) * n * ld);
-    for (int i = 0; i < n; i++)
+    const int ld = LDR(n);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const REAL *a0 = A + i * ld, *a1 = a0 + ld, *a2 = a1 + ld, *a3 = a2 + ld;
+        const int lo = shape == UPPER ? i : 0, hi = shape == LOWER ? i + 4 : n;
+        for (int j = 0; j < ld; j += 2 * VL) {
+            const int two = j + VL < ld;
+            VEC s0 = bc(0), s1 = s0, s2 = s0, s3 = s0, t0 = s0, t1 = s0, t2 = s0, t3 = s0;
+            if (two)
+                for (int p = lo; p < hi; p++) {
+                    const VEC x = AT(B + p * ld, j), y = AT(B + p * ld, j + VL);
+                    const VEC c0 = bc(a0[p]), c1 = bc(a1[p]), c2 = bc(a2[p]), c3 = bc(a3[p]);
+                    s0 += c0 * x; s1 += c1 * x; s2 += c2 * x; s3 += c3 * x;
+                    t0 += c0 * y; t1 += c1 * y; t2 += c2 * y; t3 += c3 * y;
+                }
+            else
+                for (int p = lo; p < hi; p++) {
+                    const VEC x = AT(B + p * ld, j);
+                    s0 += bc(a0[p]) * x; s1 += bc(a1[p]) * x; s2 += bc(a2[p]) * x; s3 += bc(a3[p]) * x;
+                }
+            REAL *c = C + i * ld + j;
+            AT(c, 0) = s0; AT(c, ld) = s1; AT(c, 2 * ld) = s2; AT(c, 3 * ld) = s3;
+            if (two) { AT(c, VL) = t0; AT(c, ld + VL) = t1; AT(c, 2 * ld + VL) = t2; AT(c, 3 * ld + VL) = t3; }
+        }
+    }
+    for (; i < n; i++) {
+        memset(C + i * ld, 0, sizeof(REAL) * ld);
         FN(row_axpys)(shape == UPPER ? i : 0, shape == LOWER ? i + 1 : n, ld, A + i * ld, B, ld, C + i * ld);
+    }
+}
+/* T[i,j] = sum_e Xi[p_e, i] Z[q_e, j] for i, j >= r (j from the vector boundary below r on):
+ * the part of X^-1 F_l Z that the Schur matrix reads, with (p_e, q_e) the entries of group l. */
+static void FN(schur_block)(int n, int r, int ne, const int *ent, const REAL *Xi, const REAL *Z, REAL *T) {
+    const int ld = LDR(n), j0 = r & ~(VL - 1);
+    int i = r;
+    for (; i + 4 <= n; i += 4)
+        for (int j = j0; j < ld; j += 2 * VL) {
+            const int two = j + VL < ld;
+            VEC s0 = bc(0), s1 = s0, s2 = s0, s3 = s0, t0 = s0, t1 = s0, t2 = s0, t3 = s0;
+            for (int e = 0; e < ne; e++) {
+                const REAL *x = Xi + (ent[e] / ld) * ld + i, *z = Z + (ent[e] % ld) * ld + j;
+                const VEC c0 = bc(x[0]), c1 = bc(x[1]), c2 = bc(x[2]), c3 = bc(x[3]), u = AT(z, 0);
+                s0 += c0 * u; s1 += c1 * u; s2 += c2 * u; s3 += c3 * u;
+                if (two) { const VEC v = AT(z, VL); t0 += c0 * v; t1 += c1 * v; t2 += c2 * v; t3 += c3 * v; }
+            }
+            REAL *c = T + i * ld + j;
+            AT(c, 0) = s0; AT(c, ld) = s1; AT(c, 2 * ld) = s2; AT(c, 3 * ld) = s3;
+            if (two) { AT(c, VL) = t0; AT(c, ld + VL) = t1; AT(c, 2 * ld + VL) = t2; AT(c, 3 * ld + VL) = t3; }
+        }
+    for (; i < n; i++)
+        for (int j = j0; j < ld; j += VL) {
+            VEC s0 = bc(0);
+            for (int e = 0; e < ne; e++) s0 += bc(Xi[(ent[e] / ld) * ld + i]) * AT(Z + (ent[e] % ld) * ld, j);
+            AT(T + i * ld, j) = s0;
+        }
 }
 static void FN(transpose)(int n, const REAL *A, REAL *B) {
     int ld = LDR(n);
@@ -122,6 +174,29 @@ static void FN(chol_solve)(int m, int ld, const REAL *L, REAL *x) {
         int p = 0;
         for (; p + VL <= i; p += VL) AT(x, p) -= av * AT(r, p);
         for (; p < i; p++) x[p] -= a * r[p];
+    }
+}
+/* the same with L^T stored in the upper triangle (what LAPACK leaves in our row-major array) */
+static void FN(chol_solve_upper)(int m, int ld, const REAL *U, REAL *x) {
+    for (int i = 0; i < m; i++) {
+        const REAL *r = U + (size_t)i * ld;
+        const REAL a = x[i] /= r[i];
+        const VEC av = bc(a);
+        int p = i + 1;
+        for (; p < m && (p & (VL - 1)); p++) x[p] -= a * r[p];
+        for (; p + VL <= m; p += VL) AT(x, p) -= av * AT(r, p);
+        for (; p < m; p++) x[p] -= a * r[p];
+    }
+    for (int i = m - 1; i >= 0; i--) {
+        const REAL *r = U + (size_t)i * ld;
+        REAL s = 0;
+        VEC t = bc(0), u = bc(0);
+        int p = i + 1;
+        for (; p < m && (p & (VL - 1)); p++) s += r[p] * x[p];
+        for (; p + 2 * VL <= m; p += 2 * VL) { t += AT(r, p) * AT(x, p); u += AT(r, p + VL) * AT(x, p + VL); }
+        for (; p + VL <= m; p += VL) t += AT(r, p) * AT(x, p);
+        for (; p < m; p++) s += r[p] * x[p];
+        x[i] = (x[i] - s - hsum(t) - hsum(u)) / r[i];
     }
 }
 /* Smallest eigenvalue of symmetric S (destroyed): Householder tridiagonalization, then
@@ -234,28 +309,9 @@ static int FN(iterate)(const job_t *J, inst_t *I, REAL *mat, REAL *M, REAL *vec,
         FN(mm)(n, UPPER, LxiT, Lxi, Xi);
         /* Schur matrix, lower triangle: row k, column l <= k */
         for (int l = 0; l < m; l++) {
-            memset(T, 0, sizeof(REAL) * sz);
-            int e0 = ptr[l], ne = ptr[l + 1] - e0, u = 0;
-            for (; u + 4 <= ne; u += 4) {
-                int q0 = ent[e0 + u], q1 = ent[e0 + u + 1], q2 = ent[e0 + u + 2], q3 = ent[e0 + u + 3];
-                const REAL *z0 = Z + (q0 % ld) * ld, *z1 = Z + (q1 % ld) * ld, *z2 = Z + (q2 % ld) * ld, *z3 = Z + (q3 % ld) * ld;
-                const REAL *x0 = Xi + (q0 / ld) * ld, *x1 = Xi + (q1 / ld) * ld, *x2 = Xi + (q2 / ld) * ld, *x3 = Xi + (q3 / ld) * ld;
-                for (int i = 0; i < n; i++) {
-                    VEC a0 = bc(x0[i]), a1 = bc(x1[i]), a2 = bc(x2[i]), a3 = bc(x3[i]);
-                    REAL *ti = T + i * ld;
-                    for (int j = 0; j < ld; j += VL)
-                        AT(ti, j) += a0 * AT(z0, j) + a1 * AT(z1, j) + a2 * AT(z2, j) + a3 * AT(z3, j);
-                }
-            }
-            for (; u < ne; u++) {
-                int q0 = ent[e0 + u];
-                const REAL *z0 = Z + (q0 % ld) * ld, *x0 = Xi + (q0 / ld) * ld;
-                for (int i = 0; i < n; i++) {
-                    VEC a0 = bc(x0[i]);
-                    REAL *ti = T + i * ld;
-                    for (int j = 0; j < ld; j += VL) AT(ti, j) += a0 * AT(z0, j);
-                }
-            }
+            /* Groups are numbered by their first row, and F_l is symmetric: every group k >= l lies
+             * inside rows and columns >= first row of l, and only that part of T is computed. */
+            FN(schur_block)(n, I->first[l], ptr[l + 1] - ptr[l], ent + ptr[l], Xi, Z, T);
             REAL *Ml = M + (size_t)l * mld;               /* row l holds column l of the lower part */
             for (int k = l; k < m; k++) {
                 REAL s = 0;
@@ -263,14 +319,13 @@ static int FN(iterate)(const job_t *J, inst_t *I, REAL *mat, REAL *M, REAL *vec,
                 Ml[k] = s;
             }
         }
-        if (POTRF(J) && m > 200) {
+        const int upper = POTRF(J) && m > 200;
+        if (upper) {
             /* LAPACK (column-major): upper part of our rows = lower triangle of its columns */
             char uplo = 'L';
             int info = 0, mm_ = m, ll = mld;
-            for (int k = 0; k < m; k++) t1[k] = M[(size_t)k * mld + k];
             POTRF(J)(&uplo, &mm_, M, &ll, &info);
             if (info) break;
-            for (int k = 0; k < m; k++) for (int l = 0; l < k; l++) M[(size_t)k * mld + l] = M[(size_t)l * mld + k];
         } else {
             for (int k = 0; k < m; k++) for (int l = 0; l < k; l++) M[(size_t)k * mld + l] = M[(size_t)l * mld + k];
             FN(chol)(m, mld, M, 0);
@@ -278,11 +333,13 @@ static int FN(iterate)(const job_t *J, inst_t *I, REAL *mat, REAL *M, REAL *vec,
         TOTAL(Xi, a);
         const double mu = XZ / n;
 #undef STEP
+#undef SOLVE
+#define SOLVE(x) do { if (upper) FN(chol_solve_upper)(m, mld, M, x); else FN(chol_solve)(m, mld, M, x); } while (0)
 #define STEP(Li, LiT, D) ({ FN(mm)(n, LOWER, Li, D, S); FN(mm)(n, FULL, S, LiT, T); FN(symmetrize)(n, T); \
         double l_ = FN(lam_min)(n, T, t1, t2, t3, t4); l_ < 0 ? -1.0 / l_ : 1e30; })
         /* predictor */
         memcpy(dy, w, sizeof(REAL) * m);
-        FN(chol_solve)(m, mld, M, dy);
+        SOLVE(dy);
         MATRIX(dy, dX);
         FN(mm)(n, FULL, Xi, dX, XdX);
         FN(mm)(n, FULL, XdX, Z, dZ);
@@ -304,7 +361,7 @@ static int FN(iterate)(const job_t *J, inst_t *I, REAL *mat, REAL *M, REAL *vec,
             TOTAL(H, h);
             REAL *yy = rep ? r : dy2;
             for (int k = 0; k < m; k++) yy[k] = w[k] + sm * a[k] - h[k];
-            FN(chol_solve)(m, mld, M, yy);
+            SOLVE(yy);
             REAL *Xn = rep ? dX : dX2, *Zn = rep ? dZ : dZ2;
             MATRIX(yy, Xn);
             FN(mm)(n, FULL, Xi, Xn, XdX);

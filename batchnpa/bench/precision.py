@@ -1,6 +1,7 @@
-"""Mixed precision in the native interior-point kernel: FP32 until a relative gap, then FP64.
+"""Mixed precision in the interior-point solvers: FP32 until a relative gap, then FP64.
 
     python -m batchnpa.bench.precision
+    python -m batchnpa.bench.precision --backend jax --out results/pasc27/precision/<gpu>.json
 
 For every size and switching gap: certified throughput (solve time), iterations in each precision,
 width of the proven interval, and the same with a census target (stop once the bound proves that
@@ -18,6 +19,7 @@ import numpy as np
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--backend", choices=("native", "jax"), default="native")
     p.add_argument("--cases", default="1:12000,1+AB:8000,2:2400,1+AB+AAB+ABB:200,3:30")
     p.add_argument("--gaps", default="0,1e-2,1e-3,1e-4", help="0 = FP64 only")
     p.add_argument("--out", type=Path, default=Path("results/pasc27/precision/cpu_m4.json"))
@@ -26,7 +28,16 @@ def main(argv=None):
                            deterministic_points, objective_matrices)
     from ..builder.objectives import cg_group_map
     from ..certify import certify_batch, certify_interval
-    from ..solvers.ipm_native import NativeIPM
+    device = None
+    if args.backend == "jax":
+        import jax
+        jax.config.update("jax_enable_x64", True)
+        from ..solvers.ipm_jax import BatchedIPMJax
+        device = jax.devices()[0].device_kind
+        make = lambda ms, gap: BatchedIPMJax(ms, single_gap=gap)
+    else:
+        from ..solvers.ipm_native import NativeIPM
+        make = lambda ms, gap: NativeIPM(ms, single_gap=gap)
     rows = []
     for case in args.cases.split(","):
         level, B = case.rsplit(":", 1)
@@ -35,9 +46,9 @@ def main(argv=None):
         C, off = objective_matrices(ms, cg)
         v = cg @ deterministic_points(sc).T
         target = v.max(1) + 1e-4 * (v.max(1) - v.min(1))
-        s = NativeIPM(ms)
         for gap in map(float, args.gaps.split(",")):
-            s.single_gap = gap
+            s = make(ms, gap)
+            s.solve(C, off)                                  # compile, warm up
             best = lambda **k: min((s.solve(C, off, **k) for _ in range(3)), key=lambda r: r.solve_time)
             r, q = best(), best(target=target)
             lo, up = certify_interval(ms, C, cg @ cg_group_map(ms), off, r.y, r.Y, s.G0, s.mu0)
@@ -51,7 +62,7 @@ def main(argv=None):
                          "target_proven": float(proven.mean()) if hit.any() else None})
             print(rows[-1], flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"rows": rows}, indent=1) + "\n")
+    args.out.write_text(json.dumps({"backend": args.backend, "device": device, "rows": rows}, indent=1) + "\n")
     return rows
 
 

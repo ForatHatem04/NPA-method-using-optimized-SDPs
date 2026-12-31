@@ -84,6 +84,26 @@ def analytic_center(ms: MomentStructure, G0: np.ndarray, max_iter: int = 60):
     return best[1], best[0]
 
 
+def row_order(ms: MomentStructure) -> np.ndarray:
+    """Row order that makes the Schur matrix cheap to build.
+
+    M_kl needs X^-1 F_l Z only on rows and columns that hold a group k >= l. With groups numbered by
+    their first row that is a trailing block, of size n - first(l). So rows are taken greedily: next
+    the one that starts the fewest new groups. About 0.59 of the n^4 multiply-adds remain (0.69 at
+    n = 52), without moving so many large groups to the end that reading M out of the products costs
+    more than that saves."""
+    new = (~ms.fixed_mask).astype(float)
+    has = np.zeros((ms.n, ms.G))
+    has[np.arange(ms.n)[:, None], ms.cls] = 1.0
+    order, left = [], np.ones(ms.n, bool)
+    for _ in range(ms.n):
+        i = int(np.argmin(np.where(left, has @ new, np.inf)))
+        order.append(i)
+        left[i] = False
+        new[ms.cls[i]] = 0.0
+    return np.array(order, dtype=np.int32)
+
+
 class NativeIPM:
     """Same interface as solvers.ipm.BatchedIPM.solve, plus ``target``. Raises RuntimeError if the
     kernel cannot be built; use ``make_ipm`` to fall back to NumPy."""
@@ -104,6 +124,7 @@ class NativeIPM:
         self.g0 = np.zeros(ms.G)
         self.g0[ms.cls.ravel()] = self.G0.ravel()
         self.center, self.center_residual = analytic_center(ms, self.G0)
+        self.order = row_order(ms)
 
     def solve(self, C: np.ndarray, offset=None, mask: np.ndarray | None = None, target=None) -> IPMResult:
         """C: (B, n, n) objective matrices. mask: optional (B, n) row masks. target: optional (B,);
@@ -140,8 +161,8 @@ class NativeIPM:
         dbl, i32, u8 = ctypes.c_double, ctypes.c_int32, ctypes.c_uint8
         fv, center = np.ascontiguousarray(ms.fixed_vals, float), np.ascontiguousarray(self.center, float)
         if B and self._lib.npa_ipm_batch(
-                B, ms.n, ms.G, P(cls, i32), P(fixed, u8), P(fv, dbl), P(center, dbl), P(mask, u8), P(w, dbl),
-                P(target, dbl), dbl(self.tol), dbl(self.single_gap), self.max_iter, self.patience, self.correctors,
+                B, ms.n, ms.G, P(cls, i32), P(self.order, i32), P(fixed, u8), P(fv, dbl), P(center, dbl), P(mask, u8),
+                P(w, dbl), P(target, dbl), dbl(self.tol), dbl(self.single_gap), self.max_iter, self.patience, self.correctors,
                 self.threads, ctypes.c_void_p(self._lib.dpotrf), ctypes.c_void_p(self._lib.spotrf), P(y, dbl),
                 P(Y, dbl), P(it, i32), P(it32, i32), P(gap, dbl), P(st, u8)):
             raise MemoryError("native interior-point kernel: allocation failed")

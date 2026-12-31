@@ -5,7 +5,9 @@
  *   - one instance per thread, taken from a shared counter (no batch padding, no shared BLAS);
  *   - the Schur matrix M_kl = sum_{(i,j) in k} (X^-1 F_l Z)_ij is formed from the sparsity of
  *     the F_l: every entry (p,q) of group l is one rank-one update X^-1[:,p] Z[q,:], so all
- *     groups together cost n^4 multiply-adds instead of the m^2 n^2 of M = V V^T;
+ *     groups together cost n^4 multiply-adds instead of the m^2 n^2 of M = V V^T. M is symmetric,
+ *     so later groups need only a trailing block of each product; ``order`` (a row order chosen
+ *     once per structure) makes those blocks small and leaves 0.6 to 0.7 n^4;
  *   - the start is primal and dual strictly feasible: y = analytic center of the shared
  *     feasible set, Z = t X_c^-1 - C. <F_k, X_c^-1> = 0 there, so <F_k, Z> = -w_k exactly;
  *   - an instance may stop as soon as its dual value proves a target;
@@ -35,7 +37,7 @@ enum { FULL, LOWER, UPPER };               /* shape of a left factor */
 
 typedef struct {
     int n, G, maxn, maxm, max_iter, patience, correctors;
-    const int32_t *cls;
+    const int32_t *cls, *order;
     const uint8_t *fixed, *mask;
     const double *fixed_vals, *start, *w, *target;
     double tol, single_gap;
@@ -50,7 +52,7 @@ typedef struct {
 
 typedef struct {               /* one instance: structure of S x S, scaled data, current state */
     int n, m, iters;
-    int *rows, *grp, *ptr, *pi, *pj;
+    int *rows, *grp, *ptr, *pi, *pj, *first;
     double *F0, *w, *y, *Z, *cnt, gap;
 } inst_t;
 
@@ -113,10 +115,14 @@ static int one(job_t *J, work_t *W, int b) {
     I.rows = W->ibuf; I.grp = col + J->G; I.ptr = I.grp + J->G; I.pi = I.ptr + J->G + 1; I.pj = I.pi + N * N;
     ent = I.pj + N * N;
     int *fill = ent + N * N, *c = fill + J->G;
+    I.first = c + N * N;
     I.F0 = W->inst; I.Z = I.F0 + N * N; I.w = I.Z + N * N; I.y = I.w + J->G; I.cnt = I.y + J->G;
     double *Zs = I.cnt + J->G, *ys = Zs + N * N;
     int n = 0, m = 0;
-    for (int i = 0; i < N; i++) if (!J->mask || J->mask[(size_t)b * N + i]) I.rows[n++] = i;
+    for (int q = 0; q < N; q++) {
+        const int i = J->order[q];
+        if (!J->mask || J->mask[(size_t)b * N + i]) I.rows[n++] = i;
+    }
     I.n = n; I.iters = 0;
     /* free groups of S x S, and their entries sorted by group (counting sort) */
     for (int g = 0; g < J->G; g++) col[g] = -1;
@@ -124,7 +130,7 @@ static int one(job_t *J, work_t *W, int b) {
         int g = J->cls[I.rows[i] * N + I.rows[j]];
         I.F0[i * n + j] = J->fixed[g] ? J->fixed_vals[g] : 0;
         if (J->fixed[g]) { c[i * n + j] = -1; continue; }
-        if (col[g] < 0) { col[g] = m; I.grp[m] = g; I.cnt[m] = 0; m++; }
+        if (col[g] < 0) { col[g] = m; I.grp[m] = g; I.cnt[m] = 0; I.first[m] = i; m++; }
         c[i * n + j] = col[g];
         I.cnt[col[g]] += 1;
     }
@@ -219,7 +225,7 @@ static void *worker(void *arg) {
               | posix_memalign((void **)&W.vec, 64, sizeof(double) * sv)
               | posix_memalign((void **)&W.M, 64, sizeof(double) * sM)
               | posix_memalign((void **)&W.inst, 64, sizeof(double) * (3 * N * N + 4 * G + 8));
-    W.ibuf = malloc(sizeof(int) * (N + 4 * G + 4 * N * N + 8));
+    W.ibuf = malloc(sizeof(int) * (N + 5 * G + 4 * N * N + 8));
     if (bad || !W.ibuf) return (void *)1;
     memset(W.mat, 0, sizeof(double) * sm);
     memset(W.vec, 0, sizeof(double) * sv);
@@ -234,17 +240,18 @@ static void *worker(void *arg) {
 }
 
 /* status: 0 converged, 1 best iterate, 2 target proven, 3 not solved (bad input).
+ * order: a permutation of the rows, any one gives the same answer (see solvers.ipm_native.row_order).
  * y must be pre-filled (moments that are not variables keep their value), Y with zeros.
  * single_gap <= 0: FP64 only. iters counts both precisions, iters32 the FP32 part. */
-int npa_ipm_batch(int B, int n, int G, const int32_t *cls, const uint8_t *fixed, const double *fixed_vals,
-                  const double *start, const uint8_t *mask, const double *w, const double *target, double tol,
+int npa_ipm_batch(int B, int n, int G, const int32_t *cls, const int32_t *order, const uint8_t *fixed,
+                  const double *fixed_vals, const double *start, const uint8_t *mask, const double *w, const double *target, double tol,
                   double single_gap, int max_iter, int patience, int correctors, int threads, void *dpotrf,
                   void *spotrf, double *y, double *Y, int32_t *iters, int32_t *iters32, double *gap,
                   uint8_t *status) {
     int m = 0;
     for (int g = 0; g < G; g++) m += !fixed[g];
     job_t J = {.n = n, .G = G, .maxn = n, .maxm = m, .max_iter = max_iter, .patience = patience,
-               .correctors = correctors, .cls = cls, .fixed = fixed, .mask = mask, .fixed_vals = fixed_vals,
+               .correctors = correctors, .cls = cls, .order = order, .fixed = fixed, .mask = mask, .fixed_vals = fixed_vals,
                .start = start, .w = w, .target = target, .tol = tol, .single_gap = single_gap,
                .dpotrf = (dpotrf_t)dpotrf, .spotrf = (spotrf_t)spotrf, .y = y, .Y = Y, .gap = gap,
                .iters = iters, .iters32 = iters32, .status = status, .B = B};

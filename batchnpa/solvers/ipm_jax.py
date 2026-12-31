@@ -1,4 +1,4 @@
-r"""The interior-point method in JAX, for accelerators (FP64).
+r"""The interior-point method in JAX, for accelerators.
 
 Same mathematics as solvers.ipm and solvers.ipm_native (read those first): HKM direction, Mehrotra
 predictor-corrector, SDPT3's step rule, and the primal-dual feasible start from the analytic center
@@ -16,6 +16,14 @@ of the shared feasible set. What is chosen for GPUs:
   from below, but not a guarantee: a truncated run can miss the smallest eigenvalue. If an iterate
   leaves the cone, its Cholesky factorization fails and it is moved halfway back to the last one.
 
+* The eigenvalue of the tridiagonal Lanczos matrix is bracketed by multisection: Sturm counts at 32
+  shifts at once, five rounds instead of 25 bisections, because on a GPU the number of kernel
+  launches costs more than the arithmetic.
+* Mixed precision (``single_gap`` > 0): the iteration runs in FP32 until the relative gap is below
+  single_gap and continues in FP64 from its best iterate. The Newton right-hand side contains the
+  full dual residual, so the rounding of the FP32 phase is removed by the next steps. Instances that
+  do not converge from there are solved again in FP64 from the start.
+
 Masked instances run in the full template (rows outside S are decoupled identity blocks), which
 keeps one compiled shape for every row set. On a CPU use solvers.ipm_native.
 """
@@ -30,21 +38,24 @@ from ..certify.bounds import group_sums
 from .ipm import IPMResult
 
 LANCZOS_FULL, LANCZOS = 32, 24
+SHIFTS = 32                                                 # Sturm counts per multisection round
 
 
-def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int):
+def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int, dtype: str = "float64"):
     import jax
     import jax.numpy as jnp
     from jax.scipy.linalg import solve_triangular
 
-    n = ms.n
+    n, single = ms.n, dtype == "float32"
+    tiny, eps, rounds = (1e-30, 1e-7, 4) if single else (1e-300, 1e-15, 5)
+    zeros = lambda *shape: jnp.zeros(shape, dtype)
     free = np.flatnonzero(~ms.fixed_mask)
     m, g = len(free), int(ms.counts[free].max())
     col = np.full(ms.G, m)                                  # fixed groups -> dummy variable m
     col[free] = np.arange(m)
     c = col[ms.cls]
     flat = jnp.asarray(c.ravel())
-    F0 = jnp.asarray(np.where(c == m, ms.fixed_vals[ms.cls], 0.0))
+    F0 = jnp.asarray(np.where(c == m, ms.fixed_vals[ms.cls], 0.0), dtype)
     ent = np.full((m, g), n * n)                            # entries of each group, padded
     for k in range(m):
         e = np.flatnonzero(c.ravel() == k)
@@ -52,7 +63,7 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int):
     rows = jnp.asarray(np.where(ent < n * n, ent // n, n))  # index n: a row of zeros
     cols = jnp.asarray(np.where(ent < n * n, ent % n, n))
     entj = jnp.asarray(ent)
-    eye = jnp.eye(n)
+    eye = jnp.eye(n, dtype=dtype)
 
     T = lambda A: jnp.swapaxes(A, -1, -2)
     sym = lambda A: 0.5 * (A + T(A))
@@ -68,19 +79,19 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int):
         P = jnp.pad((A @ D).reshape(B, m, n * n), ((0, 0), (0, 0), (0, 1)))
         M = sym(P[:, :, entj].sum(axis=3))
         i = jnp.arange(m)
-        return M.at[:, i, i].set(jnp.where(unused, 1.0, M[:, i, i] * (1 + 1e-15)))
+        return M.at[:, i, i].set(jnp.where(unused, 1.0, M[:, i, i] * (1 + eps)))
 
     steps = n if n <= LANCZOS_FULL else LANCZOS
-    start = jnp.asarray(np.random.default_rng(0).standard_normal(n))
+    start = jnp.asarray(np.random.default_rng(0).standard_normal(n), dtype)
 
     def lam_min(Pinv, D):
         """A lower bound (up to rounding) on the smallest eigenvalue of Pinv D Pinv^T."""
         S = sym(Pinv @ D @ T(Pinv))
         B = S.shape[0]
         v = jnp.broadcast_to(start / jnp.linalg.norm(start), (B, n))
-        V = jnp.zeros((B, steps, n), S.dtype)
-        floor = 1e-11 * jnp.sqrt((S ** 2).sum(axis=(1, 2))) + 1e-300
-        al, be = jnp.zeros((B, steps), S.dtype), jnp.zeros((B, steps), S.dtype)
+        V = zeros(B, steps, n)
+        floor = (3e-6 if single else 1e-11) * jnp.sqrt((S ** 2).sum(axis=(1, 2))) + tiny
+        al, be = zeros(B, steps), zeros(B, steps)
 
         def body(j, s):
             V, al, be, v = s
@@ -93,63 +104,68 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int):
             # Krylov space exhausted (e.g. a small mask): stop there, do not normalize noise
             go = b > floor
             return (V, al, be.at[:, j].set(jnp.where(go, b, 0.0)),
-                    jnp.where(go[:, None], u / jnp.maximum(b, 1e-300)[:, None], 0.0))
+                    jnp.where(go[:, None], u / jnp.maximum(b, tiny)[:, None], 0.0))
 
         V, al, be, _ = jax.lax.fori_loop(0, steps, body, (V, al, be, v))
-        # bisection on the tridiagonal matrix (Sturm counts), then the residual bound
-        r = jnp.abs(be) + jnp.concatenate([jnp.zeros((B, 1)), jnp.abs(be[:, :-1])], 1)
+        # multisection on the tridiagonal matrix (Sturm counts), then the residual bound
+        r = jnp.abs(be) + jnp.concatenate([zeros(B, 1), jnp.abs(be[:, :-1])], 1)
         lo, hi = (al - r).min(1), al.min(1)
         off = be[:, :-1] ** 2
+        cuts = jnp.arange(1, SHIFTS + 1, dtype=dtype) / (SHIFTS + 1)
 
-        def negative(x):
+        def negative(x):                                    # x (B, SHIFTS): is an eigenvalue below?
             def f(q, ab):
-                q = ab[0] - x - ab[1] / jnp.where(q == 0, 1e-300, q)
+                q = ab[0][:, None] - x - ab[1][:, None] / jnp.where(q == 0, tiny, q)
                 return q, q < 0
-            q0 = al[:, 0] - x
+            q0 = al[:, :1] - x
             _, neg = jax.lax.scan(f, q0, (al[:, 1:].T, off.T))
             return (q0 < 0) | neg.any(0)
 
-        def halve(_, s):
+        def narrow(_, s):
             lo, hi = s
-            x = 0.5 * (lo + hi)
+            x = lo[:, None] + (hi - lo)[:, None] * cuts
             neg = negative(x)
-            return jnp.where(neg, lo, x), jnp.where(neg, x, hi)
-        lo, hi = jax.lax.fori_loop(0, 25, halve, (lo, hi))
+            return (jnp.where(neg, lo[:, None], x).max(1), jnp.where(neg, x, hi[:, None]).min(1))
+        lo, hi = jax.lax.fori_loop(0, rounds, narrow, (lo, hi))
         # last component of the Ritz vector, from the three-term recurrence
         th = 0.5 * (lo + hi)
 
         def rec(s, ab):
             y0, y1, nn = s
             a, b_prev, b = ab
-            y2 = ((th - a) * y1 - b_prev * y0) / jnp.where(b == 0, 1e-300, b)
+            y2 = ((th - a) * y1 - b_prev * y0) / jnp.where(b == 0, tiny, b)
             big = jnp.maximum(jnp.abs(y2), 1.0)
             return (y1 / big, y2 / big, (nn + y1 ** 2) / big ** 2), None
-        bp = jnp.concatenate([jnp.zeros((B, 1)), be[:, :-1]], 1)
-        (_, last, nn), _ = jax.lax.scan(rec, (jnp.zeros(B), jnp.ones(B), jnp.zeros(B)),
+        bp = jnp.concatenate([zeros(B, 1), be[:, :-1]], 1)
+        (_, last, nn), _ = jax.lax.scan(rec, (zeros(B), zeros(B) + 1, zeros(B)),
                                         (al[:, :-1].T, bp[:, :-1].T, be[:, :-1].T))
-        tail = jnp.abs(last) / jnp.sqrt(nn + last ** 2 + 1e-300)
+        tail = jnp.abs(last) / jnp.sqrt(nn + last ** 2 + tiny)
         return th - jnp.where(steps < n, be[:, -1] * tail, 0.0)
 
     def max_step(Pinv, D):
         lam = lam_min(Pinv, D)
-        return jnp.where(lam < 0, -1.0 / jnp.minimum(lam, -1e-300), jnp.inf)
+        return jnp.where(lam < 0, -1.0 / jnp.minimum(lam, -tiny), jnp.inf)
 
-    def run(w, y, mask, target):
+    def begin(w, y, mask):
+        """Z = t X^-1 - C, dual feasible if y is the analytic center (no mask)."""
         M3 = mask[:, :, None] & mask[:, None, :]
-        pad = jnp.where(M3, 0.0, eye)                       # identity on the rows outside S
-        size = mask.sum(axis=1).astype(w.dtype)
-        cnt = total(M3.astype(w.dtype))
-        unused = cnt == 0
+        cnt = total(M3.astype(dtype))
         cut = lambda A: jnp.where(M3, A, 0.0)
-        # start: Z = t X^-1 - C, dual feasible if y is the analytic center (no mask)
-        X = cut(F0 + matrix(y)) + pad
+        X = cut(F0 + matrix(y)) + jnp.where(M3, 0.0, eye)
         L = jnp.linalg.cholesky(X)
         C = cut(matrix(w / jnp.maximum(cnt, 1)))
         H = sym(T(L) @ C @ L)
         nrm = jnp.sqrt((H ** 2).sum(axis=(1, 2)) / n)
         t = jnp.maximum(-1.3 * lam_min(jnp.broadcast_to(eye, H.shape), -H), 0.3 * nrm + 1e-8)
         Li = inv_lower(L)
-        Z = cut(sym(t[:, None, None] * (T(Li) @ Li) - C))
+        return cut(sym(t[:, None, None] * (T(Li) @ Li) - C))
+
+    def run(w, y, Z, mask, target):
+        M3 = mask[:, :, None] & mask[:, None, :]
+        pad = jnp.where(M3, 0.0, eye)                       # identity on the rows outside S
+        size = mask.sum(axis=1).astype(dtype)
+        unused = total(M3.astype(dtype)) == 0
+        cut = lambda A: jnp.where(M3, A, 0.0)
 
         def cond(s):
             return (s["it"] <= max_iter) & s["live"].any()
@@ -204,20 +220,22 @@ def _build(ms: MomentStructure, tol: float, max_iter: int, patience: int):
                     "yp": yp, "Zp": Zp}
 
         B = w.shape[0]
-        s = {"y": y, "Z": Z, "by": y, "bZ": Z, "bg": jnp.full(B, jnp.inf), "bi": jnp.zeros(B, int),
+        s = {"y": y, "Z": Z, "by": y, "bZ": Z, "bg": jnp.full(B, jnp.inf, dtype), "bi": jnp.zeros(B, int),
              "live": jnp.ones(B, bool), "hit": jnp.zeros(B, bool), "it": 0, "yp": y, "Zp": Z}
         s = jax.lax.while_loop(cond, body, s)
         return s["by"], s["bZ"], s["bg"], s["bi"], s["hit"]
 
-    return jax.jit(run), free, 8 * m * n * n
+    return jax.jit(begin), jax.jit(run), free, 8 * m * n * n
 
 
 class BatchedIPMJax:
     """Same interface as solvers.ipm_native.NativeIPM.solve. Needs jax_enable_x64."""
 
     def __init__(self, ms: MomentStructure, tol: float = 1e-8, max_iter: int = 40, patience: int = 3,
-                 batch: int | None = None, device=None):
-        """batch: instances per device call (default: as many as keep the T_l within 2 GB)."""
+                 batch: int | None = None, device=None, single_gap: float | None = None):
+        """batch: instances per device call (default: as many as keep the T_l within 2 GB).
+        single_gap: relative gap at which FP32 hands over to FP64; 0: FP64 only. Default: 1e-2 on
+        accelerators, 0 on a CPU."""
         import jax
         if not jax.config.jax_enable_x64:
             raise RuntimeError("the interior-point solver needs FP64: "
@@ -229,7 +247,11 @@ class BatchedIPMJax:
         self.g0 = np.zeros(ms.G)
         self.g0[ms.cls.ravel()] = self.G0.ravel()
         self.center, _ = analytic_center(ms, self.G0)
-        self._run, self.free, per_instance = _build(ms, tol, max_iter, patience)
+        if single_gap is None:
+            single_gap = 0.0 if (device or jax.devices()[0]).platform == "cpu" else 1e-2
+        self.single_gap = single_gap
+        self._begin, self._run, self.free, per_instance = _build(ms, tol, max_iter, patience)
+        self._run32 = _build(ms, single_gap, max_iter, 2, "float32")[1] if single_gap > 0 else None
         self.batch = batch or max(1, min(4096, int(2e9 // per_instance)))
 
     def solve(self, C: np.ndarray, offset=None, mask: np.ndarray | None = None, target=None) -> IPMResult:
@@ -252,16 +274,34 @@ class BatchedIPMJax:
         y0 = np.tile(self.center[self.free], (B, 1))
         put = (lambda a: jax.device_put(a, self.device)) if self.device is not None else jax.numpy.asarray
         P = min(self.batch, B)
-        parts = []
+        parts, no_target = [], put(np.full(P, -np.inf, np.float32))
         for s in range(0, B, P):
             idx = np.minimum(np.arange(s, s + P), B - 1)          # pad the last call: one shape
-            r = self._run(put(ws[idx]), put(y0[idx]), put(mask[idx]), put(tg[idx]))
-            parts.append([np.asarray(a)[: B - s] for a in r])
-        yb, Zb, gap, it, hit = (np.concatenate([q[k] for q in parts]) for k in range(5))
+            wj, y0j, mj, tj = put(ws[idx]), put(y0[idx]), put(mask[idx]), put(tg[idx])
+            Z0 = self._begin(wj, y0j, mj)
+            if self._run32 is None:
+                r, n32 = self._run(wj, y0j, Z0, mj, tj), jax.numpy.zeros(P, int)
+            else:
+                f = lambda a: a.astype("float32")
+                y32, Z32, g32, i32, _ = self._run32(f(wj), f(y0j), f(Z0), mj, no_target)
+                good = g32 < 1                                    # else no progress: start over
+                r = list(self._run(wj, jax.numpy.where(good[:, None], y32, y0j),
+                                   jax.numpy.where(good[:, None, None], Z32, Z0), mj, tj))
+                r[3] = r[3] + i32
+                n32 = i32
+                bad = ~((r[2] <= self.tol) | r[4])
+                if bad.any():                                     # the FP32 state was unusable
+                    q = self._run(wj, y0j, Z0, mj, tj)
+                    take = bad & ((q[2] < r[2]) | q[4])
+                    n32 = jax.numpy.where(take, 0, n32)
+                    r = [jax.numpy.where(take.reshape((-1,) + (1,) * (a.ndim - 1)), a, b) for a, b in zip(q, r)]
+            parts.append([np.asarray(a)[: B - s] for a in (*r, n32)])
+        yb, Zb, gap, it, hit, it32 = (np.concatenate([q[k] for q in parts]) for k in range(6))
         y = np.tile(np.where(ms.fixed_mask, ms.fixed_vals, self.g0), (B, 1))
         y[:, self.free] = yb
         return IPMResult(y=y, Y=-Zb * scale[:, None, None], value=(w * yb).sum(axis=1) + offset,
                          iters=it, converged=(gap <= self.tol) | hit, gap=gap,
                          solve_time=time.perf_counter() - t0,
-                         meta={"backend": "jax-ipm", "tol": self.tol, "batch": P, "target_reached": hit,
+                         meta={"backend": "jax-ipm", "tol": self.tol, "batch": P, "single_gap": self.single_gap,
+                               "iters_fp32": it32, "target_reached": hit,
                                "device": str(self.device or jax.devices()[0])})
