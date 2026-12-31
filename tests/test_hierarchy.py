@@ -194,13 +194,13 @@ def test_known_values_are_reproduced():
         # exact arithmetic: never below the true value; how far above depends on the accuracy
         # SCS reaches on the platform (9e-7 on macOS, 1.2e-6 on Linux)
         assert 0 <= bound(record) - (1 + math.sqrt(11 / 3)) < 5e-6
-    assert bound(cglmp3_2) <= bound(cglmp3_ab) + 1e-6
+    assert bound(cglmp3_2) <= bound(cglmp3_ab) + 5e-6      # equal values, solver accuracy
 
     i3322_ab = solve_family("i3322", "1+AB")
     i3322_2 = solve_family("i3322", "2")
     for record in (i3322_ab, i3322_2):
         assert 0.25093 < bound(record) < 0.2515
-    assert bound(i3322_2) <= bound(i3322_ab) + 1e-6
+    assert bound(i3322_2) <= bound(i3322_ab) + 5e-6
 
 
 def test_cli_writes_records(tmp_path, capsys):

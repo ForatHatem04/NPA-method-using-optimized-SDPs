@@ -105,3 +105,18 @@ def test_saturation_in_exact_arithmetic(setup):
     assert lo[0] - up[3] > Fraction(5, 10 ** 4)
     assert lo[1] - up[3] > Fraction(2, 10 ** 5)
     assert up[2] - lo[3] < Fraction(1, 10 ** 6)
+
+
+def test_flora_et_al_use_the_same_inequality(setup):
+    """I3322 as printed in arXiv:2607.14755, eq. (I3322), read as projector moments, is ours
+    after swapping inputs 0 and 1 of both parties; so subsets correspond word by word."""
+    from batchnpa.builder.objectives import cg_words
+    A, B = (lambda x: (0, x, 0)), (lambda y: (1, y, 0))
+    theirs = {(A(0), B(0)): 1, (A(0), B(1)): 1, (A(1), B(0)): 1, (A(1), B(1)): 1, (A(0), B(2)): -1,
+              (A(1), B(2)): 1, (A(2), B(0)): -1, (A(2), B(1)): 1, (A(1),): -1, (B(0),): -1, (B(1),): -2}
+    swap = {0: 1, 1: 0, 2: 2}
+    ours = {w: c for w, c in zip(cg_words(I3322_SCENARIO), i3322()) if c}
+    assert {tuple((p, swap[x], a) for p, x, a in w): c for w, c in theirs.items()} == ours
+    ms, _, _, _ = setup
+    cand = [ms.words[r] for r in np.flatnonzero(~level_mask(ms, "1"))]
+    assert {tuple((p, swap[x], a) for p, x, a in w) for w in cand} == set(cand) and len(cand) == 21
