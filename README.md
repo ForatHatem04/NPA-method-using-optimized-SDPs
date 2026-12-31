@@ -104,6 +104,36 @@ converged instance still gets a valid, just looser, bound.
 last bit, replace it with a verified eigenvalue bound (e.g. Rump's Cholesky
 test). The code is written so that only this one term changes.
 
+## Exact rational certificates (CGLMP₃ and I3322)
+
+`batchnpa/hierarchy.py` builds the projector-word moment matrices of CGLMP₃
+and I3322 at levels 1, 1+AB and 2, solves one relaxation with SCS, and turns
+the dual into an exact rational bound: an integer PSD factor and a vector of
+nonnegative integer probability multipliers, evaluated in integer arithmetic.
+No step of the bound is a floating-point error estimate, so it holds to the
+last bit.
+
+```sh
+python -m batchnpa.hierarchy --out benchmarks/projector-hierarchy.json
+```
+
+| Family | Level | Matrix | Groups | Certified bound |
+|---|---|---|---|---|
+| CGLMP₃ | 1 | 9 | 34 | 3.154700550 |
+| CGLMP₃ | 1+AB | 25 | 98 | 2.914854413 |
+| CGLMP₃ | 2 | 41 | 250 | 2.914855114 |
+| I3322 | 1 | 7 | 22 | 0.366025425 |
+| I3322 | 1+AB | 16 | 58 | 0.251470977 |
+| I3322 | 2 | 28 | 154 | 0.250940532 |
+
+The level-1 bounds are the closed forms 2 + 2/√3 and (√3 − 1)/2, and level
+1+AB already reaches 1 + √(11/3) for CGLMP₃. Each bound lies 1e-8 to 8e-7
+above the SCS estimate it was built from, and a 1e-12 SCS solve of the same
+relaxation stays at or below every bound (slack 2e-8 to 9e-7). The tests replay
+the recorded certificates, check the closed forms and the local bounds, and
+require malformed certificates to be rejected.
+[Records](benchmarks/projector-hierarchy.json). The SCS re-solve at tolerance 1e-12 is reproduced by `python -m batchnpa.check_hierarchy benchmarks/projector-hierarchy.json`.
+
 ## Layout
 
 ```
