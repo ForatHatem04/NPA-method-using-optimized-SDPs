@@ -236,22 +236,29 @@ def _classical_word_value(word, fa, fb) -> float:
 
 def _quantum_moment_matrix(ms: MomentStructure, rng, d: int = 2) -> np.ndarray:
     """Real part of the moment matrix of a random quantum strategy: a random pure state
-    on C^d x C^d and random rank-1 projectors for each (party, input, outcome 0)."""
+    on C^d x C^d and, per input, orthogonal rank-1 projectors for all outcomes but the last
+    (d is raised to the number of outcomes if needed)."""
     from ..builder.reduce import ALICE, BOB
     sc = ms.scenario
-    _check_binary(sc)
+    d = max(d, sc.outputs_a, sc.outputs_b)
 
-    def proj():
-        v = rng.standard_normal(d) + 1j * rng.standard_normal(d)
-        v /= np.linalg.norm(v)
-        return np.outer(v, v.conj())
+    def projectors(count):
+        out = []
+        for _ in range(count):
+            v = rng.standard_normal(d) + 1j * rng.standard_normal(d)
+            for u in out:                                 # Gram-Schmidt: orthogonal outcomes
+                v = v - (u.conj() @ v) * u
+            out.append(v / np.linalg.norm(v))
+        return [np.outer(v, v.conj()) for v in out]
 
     I = np.eye(d)
     ops = {}
     for x in range(sc.inputs_a):
-        ops[(ALICE, x, 0)] = np.kron(proj(), I)
+        for a, P in enumerate(projectors(sc.outputs_a - 1)):
+            ops[(ALICE, x, a)] = np.kron(P, I)
     for y in range(sc.inputs_b):
-        ops[(BOB, y, 0)] = np.kron(I, proj())
+        for b, P in enumerate(projectors(sc.outputs_b - 1)):
+            ops[(BOB, y, b)] = np.kron(I, P)
     psi = rng.standard_normal(d * d) + 1j * rng.standard_normal(d * d)
     psi /= np.linalg.norm(psi)
     vecs = []
