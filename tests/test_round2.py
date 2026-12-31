@@ -242,6 +242,20 @@ def test_start_ignores_order_and_masks_keep_the_old_path():
     assert np.allclose(zero.value, off, atol=1e-7)
 
 
+@pytest.mark.parametrize("level,closed", [("1", True), ("1+AB", True), ("2", True), ("1+AB+AAB+ABB", False)])
+def test_center_in_closed_form(level, closed):
+    from batchnpa.builder import CGLMP3_SCENARIO, CHSH_SCENARIO
+    from batchnpa.screen.geometry import interior_point
+    from batchnpa.solvers.ipm_native import analytic_center, exact_center
+    for s in (sc, CHSH_SCENARIO):
+        ms = build_moment_structure(s, level)
+        y = exact_center(ms)
+        assert (y is not None) == closed
+        if closed:
+            assert np.abs(y - analytic_center(ms, interior_point(ms)[0])[0]).max() < 1e-9
+    assert exact_center(build_moment_structure(CGLMP3_SCENARIO, "1+AB")) is None
+
+
 @needs_native
 def test_warm_start_from_a_given_pair():
     from batchnpa.solvers.ipm_native import NativeIPM
@@ -272,3 +286,85 @@ def test_atlas_pipeline(tmp_path):
     assert np.array_equal(za["local"][700:1200], zc["local"])              # ids are seeds
     assert (np.maximum(za["lower"][700:1200], zc["lower"]) <= np.minimum(za["upper"][700:1200], zc["upper"])).all()
     assert c["closed_form"] is False and c["instances_per_stage"]["sdp_1AB"] == 500
+
+
+# ---------------------------------------------------------------- the row theorem and the exact proofs
+def _load(name):
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / "proofs"
+    spec = importlib.util.spec_from_file_location(name, root / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, root
+
+
+@needs_native
+def test_core_of_i3322_and_the_lattice_table(tmp_path):
+    """24 programs say the same as the table of all 2^21 subsets, and a fresh witness passes the checker."""
+    import json
+    from pathlib import Path
+
+    from batchnpa.lattice.deletion import DeletionTest, witness
+    ms = build_moment_structure(sc, "2")
+    T = DeletionTest(ms)
+    c = T.cores(i3322()[None], 1e-7)[0]
+    assert c.status == "core" and len(c.rows) == 16 and 2.08e-5 < c.margin < 2.09e-5
+    bits = sum(1 << int(np.flatnonzero(T.cand == r)[0]) for r in c.rows)
+    table = Path(__file__).resolve().parents[1] / "results/pasc27/lattice/lattice.npz"
+    if table.exists():
+        with np.load(table) as z:
+            good, sup = z["upper"] <= c.full[0] + 1e-7, z["lower"] > c.full[1] + 1e-7
+            assert (good | sup).all() and good.any()                           # one representative per orbit
+            from batchnpa.lattice.symmetry import apply_action, row_action, stabilizer
+            has = np.zeros(len(good), bool)
+            for p in row_action(ms, stabilizer(ms, i3322())):
+                has |= (apply_action(p, z["bits"]).astype(np.int64) & bits) == bits
+            assert np.array_equal(has, good)
+    f = tmp_path / "w.json"
+    d = witness(T, i3322(), c)
+    f.write_text(json.dumps(d))
+    check, _ = _load("verify_core")
+    check.main(f)
+    d["without"]["A2B0"][3][4] += 1                                           # any tampering is noticed
+    f.write_text(json.dumps(d))
+    with pytest.raises(AssertionError):
+        check.main(f)
+
+
+@needs_native
+def test_no_single_smallest_set_is_reported_as_such():
+    from batchnpa.lattice.deletion import DeletionTest
+    T = DeletionTest(build_moment_structure(sc, "2"))
+    cg = correlator_marginal_batch(sc, 40, 0.25)
+    c = T.cores(cg, local_range(cg, D).eps_lo)
+    assert {x.status for x in c} == {"core", "none"}
+    for x in c:                                                                # deletions never lower the value
+        assert (x.deletion[:, 1] >= x.full[0]).all() and x.base[1] >= x.full[0]
+
+
+def test_shipped_proofs():
+    check, root = _load("verify_core")
+    check.main(root / "i3322_core.json")
+    check, root = _load("verify_tail")
+    assert len(check.main(root / "atlas_tail.npz")) == 88
+
+
+def test_tail_checker_rejects_wrong_data(tmp_path):
+    check, root = _load("verify_tail")
+    with np.load(root / "atlas_tail.npz") as z:
+        d = {k: z[k] for k in z.files if k in ("names", "rows88", "c0", "F0", "p0", "M0")}
+    d["names"] = d["names"][:1]
+    f = tmp_path / "t.npz"
+
+    def run(**change):
+        np.savez(f, **{**d, **change})
+        return check.main(f)
+    assert len(run()) == 1
+    M, F, c = d["M0"].copy(), d["F0"].copy(), d["c0"].copy()
+    M[0] = M[0] * 1.001                                                       # norm above 1
+    F[0, 0] += 1 << 40
+    c[3] = str(int(c[3]) * 2)
+    for bad in ({"M0": M}, {"F0": F}, {"c0": c}, {"rows88": np.roll(d["rows88"], 1)}):
+        with pytest.raises(AssertionError):
+            run(**bad)

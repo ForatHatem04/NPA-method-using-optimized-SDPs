@@ -87,6 +87,38 @@ def analytic_center(ms: MomentStructure, G0: np.ndarray, max_iter: int = 60):
     return best[1], best[0]
 
 
+def exact_center(ms: MomentStructure):
+    """Group vector of the analytic center in closed form, or None where the formula does not apply.
+
+    Binary outcomes and a row set that contains every reduced subword of its rows: with P = (1 + S) / 2,
+    S^2 = 1, a row P_w is a combination of rows S_v over the subwords v of w, P = T S with T triangular and
+    invertible. The rows S_v have unit diagonal in every feasible matrix, so det X = det(T)^2 det(Gram of
+    S) <= det(T)^2 by Hadamard, with equality where that Gram matrix is the identity: at the trace of the
+    free product of the groups Z_2, a valid moment matrix. Hence X_c = T T^T."""
+    from itertools import combinations
+    if ms.scenario.outputs_a != 2 or ms.scenario.outputs_b != 2:
+        return None
+    index = {w: i for i, w in enumerate(ms.words)}
+    T = np.zeros((ms.n, ms.n))
+    for i, w in enumerate(ms.words):
+        for k in range(len(w) + 1):
+            for sub in combinations(w, k):
+                r = []
+                for s in sub:                          # Alice's letters come first, so equal ones cancel here
+                    if r and r[-1] == s:
+                        r.pop()
+                    else:
+                        r.append(s)
+                j = index.get(tuple(r))
+                if j is None:
+                    return None
+                T[i, j] += 0.5 ** len(w)
+    X = T @ T.T                                        # dyadic numbers: exact in FP64
+    y = np.zeros(ms.G)
+    y[ms.cls] = X
+    return y if np.array_equal(y[ms.cls], X) and np.array_equal(y[ms.fixed_mask], ms.fixed_vals[ms.fixed_mask]) else None
+
+
 def center_hessian_inverse(ms: MomentStructure, center: np.ndarray, order: np.ndarray):
     """(inverse of H_kl = <F_k, P F_l P> with P = X_c^-1, group ids of its rows), the rows in the order in
     which the kernel meets the free groups when it reads the matrix in row order ``order``."""
@@ -150,7 +182,9 @@ class NativeIPM:
         self.G0, self.mu0 = interior_point(ms)
         self.g0 = np.zeros(ms.G)
         self.g0[ms.cls.ravel()] = self.G0.ravel()
-        self.center, self.center_residual = analytic_center(ms, self.G0)
+        self.center, self.center_residual = exact_center(ms), 0.0
+        if self.center is None:
+            self.center, self.center_residual = analytic_center(ms, self.G0)
         self.order = row_order(ms)
         self.hinv, self.hgrp = center_hessian_inverse(ms, self.center, self.order) if series else (None, None)
 
