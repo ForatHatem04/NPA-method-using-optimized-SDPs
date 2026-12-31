@@ -124,6 +124,7 @@ class BatchedADMM:
         self.fused_active = None  # for "-fused" projections: True if the Pallas kernel is used
         self._extra_compile_s = 0.0
         self._cert_ctx = None  # set by solve() while the certified-bound check is active
+        self._cert_best = None  # best bound proven by those checks, per instance of the last solve
         self._masked = False   # set by solve(): masked runs use their own compiled kernels
         if st.mask_average not in ("inside", "all"):
             raise ValueError(f"mask_average must be 'inside' or 'all', got {st.mask_average!r}")
@@ -655,6 +656,7 @@ class BatchedADMM:
         C_np = np.asarray(C, dtype=np.float64)
         B = C_np.shape[0]
         C_cert = C_np                 # the certificate always uses the given matrices
+        self._cert_best = None
         self._masked = mask is not None
         if self._masked:
             from ..builder.masks import restrict_objective
@@ -714,8 +716,9 @@ class BatchedADMM:
             from concurrent.futures import ThreadPoolExecutor
             pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1))
             tgt = None if target is None else np.asarray(target, dtype=np.float64)
-            self._cert_ctx = {"pool": pool,
-                              "check": self._make_cert_check(C_np, offset, scale, tgt, mask)}
+            self._cert_best = np.full(B, np.inf)
+            self._cert_ctx = {"pool": pool, "check": self._make_cert_check(
+                C_np, C_cert, offset, scale, tgt, mask, self._cert_best)}
         t0 = time.perf_counter()
         self._extra_compile_s = 0.0
         try:
@@ -810,16 +813,21 @@ class BatchedADMM:
                                 "device": str(jax.devices()[0] if self.device is None else self.device),
                                 "n_devices": self.ndev})
 
-    def _make_cert_check(self, C_np, offset, scale, target, mask=None):
+    def _make_cert_check(self, C_np, C_cert, offset, scale, target, mask, best):
         """Host-side check for the certified-bound early stop: given global ids and the
-        gathered (X, U, rho, r) of active slots, return a bool mask of instances to stop."""
+        gathered (X, U, rho, r) of active slots, return a bool mask of instances to stop.
+
+        Every bound computed here is proven, so the smallest one is kept in ``best``. The
+        final state of a stopped instance is up to two chunks later, and its own bound can
+        have drifted back above the target; without ``best`` that proof would be lost."""
         from ..certify.bounds import _certify_chunk
         st = self.settings
 
         def check(g, X, U, rho, r):
             Y = (scale[g] * rho.astype(np.float64))[:, None, None] * U.astype(np.float64)
-            bound = _certify_chunk(self.ms, C_np[g], offset[g], Y,
+            bound = _certify_chunk(self.ms, C_cert[g], offset[g], Y,
                                    None if mask is None else mask[g])["bound"]
+            best[g] = np.fmin(best[g], bound)
             stop = np.zeros(len(g), bool)
             if target is not None:
                 stop |= bound <= target[g]
@@ -862,6 +870,9 @@ class BatchedADMM:
         for f in futures:
             f.result()
         pool.shutdown()
+        if self._cert_best is not None:          # proven by an early-stop check
+            cert["bound"] = np.minimum(cert["bound"], self._cert_best)
+            cert["correction"] = cert["bound"] - cert["dual_value"]
         t2 = time.perf_counter()
         return res, cert, {"total_s": t2 - t0, "tail_s": t2 - t1, "jobs": len(futures)}
 
