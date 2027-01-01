@@ -143,7 +143,8 @@ class Study:
             i = self.open()
             if not len(i):
                 break
-            v, s = chain_search(self.cg[i], dim, ranks, sweeps, moving, self.U[i] - 0.2 * DELTA * self.R[i], self.threads)
+            # enough means: decides YES. A target derived from the upper bound on Q could lie below that.
+            v, s = chain_search(self.cg[i], dim, ranks, sweeps, moving, self.U2[i] + 1.01 * DELTA * self.R[i], self.threads)
             self.keep(i, v, s, dim)
         self.clock("chains", t0)
 
