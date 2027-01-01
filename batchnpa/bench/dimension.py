@@ -41,6 +41,9 @@ RESCUE = ("3+AABB+AAAB", "3+AABB+AAAB+ABBB", "4")
 RESERVES = (10 ** 4, 10 ** 5, 10 ** 6, 10 ** 3, 10 ** 7)
 BIT_CHOICES = (24, 26, 28, 30, 32, 36, 40, 44)
 RANDOM = ((2, 80, 260), (3, 100, 400), (4, 24, 200))
+#: last chain searches: many more relabelled starts
+WIDE = ((16, tuple(range(24)), 300, True), (20, tuple(range(60)), 300, True), (28, tuple(range(24)), 400, True),
+        (36, tuple(range(8)), 500, True))
 
 
 @lru_cache(maxsize=1)
@@ -120,15 +123,16 @@ class Study:
             if v[j] > self.big[k]:
                 self.big[k], self.wit[0][k], self.dim[k] = v[j], strat[j], dim
 
-    def random(self, plan=RANDOM, i=None):
+    def random(self, plan=RANDOM, i=None, enough=None):
         from ..screen.geometry import cg_to_corr
         from ..screen.seesaw import proven_lower, seesaw_native
         t0 = time.perf_counter()
         i = np.arange(len(self.cg)) if i is None else i
         for dim, restarts, iters in plan:
             if len(i):
-                P, A, B, _ = seesaw_native(self.sc, cg_to_corr(self.sc, self.cg[i])[1], dim, restarts, iters, seed=7000 + dim,
-                                           ids=self.ids[i], threads=self.threads)
+                d0, d, _ = cg_to_corr(self.sc, self.cg[i])
+                P, A, B, _ = seesaw_native(self.sc, d, dim, restarts, iters, seed=7000 + dim, ids=self.ids[i], threads=self.threads,
+                                           enough=None if enough is None else enough[i] - d0)
                 self.keep(i, proven_lower(self.sc, self.cg[i], P, A, B)[0], list(zip(P, A, B)), dim)
         self.clock("random_starts", t0)
 
@@ -189,15 +193,16 @@ class Study:
         from ..screen.chain import FIRST, LONG, SCHEDULE
         self.random()
         self.qubit_upper()
+        loose = np.flatnonzero(self.U2 - np.maximum(self.low[2], self.L) > 1e-6 * self.R)
+        self.random(((2, 20000, 1000),), loose, self.U2 - 2e-7 * self.R)
         maybe3 = lambda: np.flatnonzero((self.low[3] - self.U2 > DELTA * self.R) & ~self.three())
         for level in GLOBAL:
             self.global_upper(level, np.union1d(self.open(), maybe3()))
             self.chains(FIRST + SCHEDULE)
         self.chains(LONG)
-        self.random(((2, 400, 1500), (3, 400, 1500)), self.open())
         for level in RESCUE:
             self.global_upper(level, self.open())
-        self.chains(LONG)
+        self.chains(WIDE)
 
     def record(self, k):
         """The witnesses of one instance, still with 44-bit factors."""
