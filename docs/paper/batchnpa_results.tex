@@ -122,13 +122,13 @@ $I_{3322}$. Recent preprints prove that no finite dimension attains the quantum 
 $I_{3322}$~\cite{pauwels2026,douglas2026} and enclose that value to 55 digits~\cite{krohn2026}. We do not improve on them:
 our intervals are $10^{-4}$ of the range wide, but they are for arbitrary objectives. Facets of the scenario with four
 settings are listed in~\cite{cruzeiro2018}, and \cite{staufenbiel2026} samples facets of larger scenarios; both concern the
-local polytope, not certified quantum values. Falconi~\cite{falconi2026} proves that local dimensions three and four do not beat qubits on $I_{3322}$ itself.
+local polytope, not certified quantum values. Falconi~\cite{falconi2026} proves that local dimensions three and four do not beat qubits on $I_{3322}$ itself, and Coladangelo~\cite{coladangelo2026} that no finite dimension attains its maximum.
 
 Bounds for a fixed local dimension come from semidefinite hierarchies over sampled or analytic moment
 spaces~\cite{navascues2014,navascues2015,navascues2015b}. Inequalities that qubits seem unable to violate, although qutrits do, were found with imperfect
 detectors: Brunner et al.~\cite{brunner2007} located a threshold of about $43\,\%$ numerically, V\'ertesi, Pironio and Brunner~\cite{vertesi2010} report ``strong
 numerical evidence'' at $0.428$, and \cite{navascues2014} an upper bound of \sci{3.7}{-9} there. We found no earlier proof that a qubit value equals the classical one in such a
-case, no exact threshold, and no census of this kind. Learned dual bounds for conic programs exist~\cite{tanneau2024}; ours are completed exactly and then certified.
+case, no exact threshold, and no census of this kind. Kriv\'achy et al.~\cite{krivachy2021} already predict primal and dual certificates of the NPA hierarchy with a neural network, for the question whether a given behaviour is quantum; learned dual bounds for general conic programs are in~\cite{tanneau2024}. The idea of predicting a certificate is therefore not new. Ours treats the optimization of an inequality, with a linear regression, an exact completion and a bound that includes rounding. Naceur et al.~\cite{naceur2025} extract rigorous bounds for noncommutative problems from inexact solutions by rational post-processing.
 The no-signalling argument of \S\ref{sec:closed} uses the binary
 polytope characterized by Jones and Masanes~\cite{jones2005}.
 

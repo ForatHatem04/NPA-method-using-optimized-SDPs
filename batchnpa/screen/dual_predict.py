@@ -17,8 +17,9 @@ A prediction is never trusted. It becomes a dual matrix Y = -T^T Z T on the rows
 certificate as the output of any solver; a wrong prediction costs about a microsecond. ``upper`` returns +inf where
 nothing was proven.
 
-Training: python -m batchnpa.bench.train_dual (20 s), weights in dual_predict.npz. Learning dual bounds for
-conic programs is not new (Tanneau and Van Hentenryck, arXiv:2402.03086); the point here is the exact
+Training: python -m batchnpa.bench.train_dual (20 s), weights in dual_predict.npz. Predicting
+certificates is not new (Krivachy et al., arXiv:2011.05785, for the NPA hierarchy; Tanneau and Van Hentenryck,
+arXiv:2402.03086, for conic programs); the point here is the exact
 completion, the symmetry and the proof.
 """
 from __future__ import annotations
