@@ -297,7 +297,7 @@ def main(argv=None):
     clock.append(time.perf_counter())
     runs = []
     for _ in range(max(1, args.repeats)):
-        P = Pipeline(sc, cg, args.seed + np.arange(args.n), bounds, args, None if args.no_walls else Library.empty(sc), pool)
+        P = Pipeline(sc, cg, args.seed + np.arange(args.n), bounds, args, None if args.no_walls else Library.empty(sc, level="1+AB"), pool)
         runs.append((P, P.run(args.chunk)))
     walls = [r["wall_s"] for _, r in runs]
     P, res = runs[int(np.argsort(walls)[(len(walls) - 1) // 2])]
