@@ -6,6 +6,11 @@ python proofs/verify_tail.py      # needs NumPy to read the file; all arithmetic
 python proofs/verify_threshold.py # standard library only, like the next two
 python proofs/verify_dimension.py proofs/qubit_examples.json.gz proofs/qubit_census.json.gz
 python proofs/verify_cones.py
+python proofs/verify_trees.py     # these five need no options and also run with python -I -S -O
+python proofs/verify_triangle.py
+python proofs/verify_floor.py
+python proofs/verify_fixed_settings.py
+python proofs/verify_columns.py
 ```
 
 | File | Statement | Contents |
@@ -16,9 +21,16 @@ python proofs/verify_cones.py
 | `qubit_census.json.gz` | For the 399 instances of the atlas that a strategy of dimension at most two did not settle: does the quantum value exceed the two-qubit value by more than 1e-4 of the range? 358 yes, 41 no; for 94 the two-qubit value is exactly the classical value | strategies and 13 dual matrices each |
 | `qubit_examples.json.gz` | Inequalities with small integer coefficients that no two-qubit state violates, although qutrits do | the same, with the radius in which the coefficients may change |
 | `cones.json` | Levels 1 (with no-signalling), 1+AB, 2 and 3 prove strictly more and more inequalities without a quantum advantage | 3 moment matrices, 3 sums of squares |
+| (in the checker) | Every binary-tree inequality with N >= 3 leaves, I_NN22 among them, is violated by states of Schmidt number at most two if and only if eta > 3/7 | `verify_trees.py`: identities and 12 polynomials in two variables |
+| (in the checker) | The same for I4322^2 | `verify_triangle.py`: identities and sign certificates on 19 cells |
+| (in the checker) | The inequality behind the two local models for every Bell inequality | `verify_floor.py` |
+| `fixed_settings.json` | Three sets of measurements for t = 1/10 are local up to a stated efficiency and violate a facet above it | integer rays, tables, mixtures of deterministic points |
+| `columns.json` | Tree inequalities are violated by states of Schmidt rank 3, 4 and 5 from the stated efficiencies on | integer columns and tests |
+
+The mathematics around the last five is in [docs/detector_limits.md](../docs/detector_limits.md); `polynomials.py` holds the exact polynomial arithmetic.
 
 The 88 are the instances that the first 3 x 1,000,000 atlas runs left open; `mixed0.25_598813` means seed 598813 of
-`correlator_marginal_batch(lam=0.25)`. Both checkers re-derive the word algebra themselves. They stop with an
+`correlator_marginal_batch(lam=0.25)`. Both checkers (`verify_core.py` and `verify_tail.py`) re-derive the word algebra themselves. They stop with an
 assertion if any check fails, so do not run them with `-O`.
 
 What is not claimed: for the first statement, equality of two optima (it has a tolerance); for the census, anything about gaps below 1e-4 of the range or other random families; the least dimension that a strategy needs, or

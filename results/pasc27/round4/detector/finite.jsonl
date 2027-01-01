@@ -1,0 +1,8 @@
+{"what": "finite", "alice": 6, "bob": 8, "t": 0.05, "complex": false, "seed": 37, "starts": 191, "failed_programs": 0, "best": 2.326276663790588, "best_minus_7_3": -0.007056669542745642, "starts_above": 0}
+{"what": "finite", "alice": 6, "bob": 6, "t": 0.4, "complex": true, "seed": 36, "starts": 673, "failed_programs": 0, "best": 2.030179547569399, "best_minus_7_3": -0.30315378576393437, "starts_above": 0}
+{"what": "finite", "alice": 4, "bob": 4, "t": 0.1, "complex": false, "seed": 31, "starts": 568, "failed_programs": 0, "best": 2.305684094886687, "best_minus_7_3": -0.027649238446646685, "starts_above": 0}
+{"what": "finite", "alice": 5, "bob": 6, "t": 0.2, "complex": false, "seed": 34, "starts": 650, "failed_programs": 0, "best": 2.2309221474960403, "best_minus_7_3": -0.10241118583729314, "starts_above": 0}
+{"what": "finite", "alice": 5, "bob": 4, "t": 0.02, "complex": false, "seed": 32, "starts": 380, "failed_programs": 0, "best": 2.33219757956452, "best_minus_7_3": -0.0011357537688136965, "starts_above": 0}
+{"what": "finite", "alice": 5, "bob": 5, "t": 0.05, "complex": true, "seed": 33, "starts": 391, "failed_programs": 0, "best": 2.2918815299295607, "best_minus_7_3": -0.04145180340377275, "starts_above": 0}
+{"what": "finite", "alice": 6, "bob": 5, "t": 0.03, "complex": false, "seed": 35, "starts": 230, "failed_programs": 0, "best": 2.3229256192981778, "best_minus_7_3": -0.010407714035155724, "starts_above": 0}
+{"what": "finite", "alice": 7, "bob": 6, "t": 0.01, "complex": false, "seed": 38, "starts": 98, "failed_programs": 0, "best": 2.3330491532509656, "best_minus_7_3": -0.0002841800823678575, "starts_above": 0}

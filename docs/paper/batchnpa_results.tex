@@ -27,7 +27,7 @@
 
 \title{BatchNPA: Throughput-Oriented, Certified NPA Bounds\\for Batches of Bell Inequalities\\[4pt]
 \large Technical report of results to date (development snapshot)}
-\author{Forat Hatem \and Ahmed Shacker Helmi\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}\\ \small branch \texttt{shacker-round3}}
+\author{Forat Hatem \and Ahmed Shacker Helmi\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}\\ \small branch \texttt{shacker-round4}}
 \date{1 January 2027}
 
 \begin{document}
@@ -51,8 +51,10 @@ subsets between levels 1 and 2, and prove from 24 programs that a subset reaches
 
 The certified values answer a question about dimension. Of these $3\times10^6$ inequalities, 358 have a quantum value that exceeds the
 best value of two qubits by more than $10^{-4}$ of the range, all others do not, and for 94 of the 358 qubits reach \emph{exactly} the
-classical value: every violation then certifies entanglement of Schmidt number at least three. The 399 instances that the atlas did not settle by itself have integer certificates. The same method proves a theorem on a known
-inequality: with one perfect detector and one of efficiency $\eta$, qubits violate $I_{3322}$ if and only if $\eta>3/7$; in earlier work we found only numerical evidence for a threshold near $0.43$.
+classical value: every violation then certifies entanglement of Schmidt number at least three. The 399 instances that the atlas did not settle by itself have integer certificates.
+
+For one perfect detector and one of efficiency $\eta$ we prove an exact limit for infinitely many inequalities at once: every rooted binary tree defines one, $I_{3322}$ and all $I_{NN22}$ among them, and qubits violate each of them if and only if $\eta>3/7$.
+Further settings do not help. Two local models bound \emph{all} Bell inequalities: none is violated at $\eta\le3/7$ by strongly entangled qubits, and none at $\eta\le2/5$ in the weak-entanglement limit in which $3/7$ is approached. In earlier work we found only numerical evidence for a threshold near $0.43$.
 
 The report also keeps the earlier results on a batched ADMM in reduced precision: factorization-free projections, compaction, measurements on NVIDIA T4, L4 and
 A100, the failure rate of raw solver outputs, and certificate reuse. For problems of this size the interior-point method has replaced it.
@@ -68,7 +70,7 @@ Bell inequality by a sequence of SDPs. Many tasks need such bounds for
 \emph{many} inequalities: surveys of random or structured Bell expressions,
 parameter sweeps, and dataset generation. In these tasks every SDP has the
 same structure and only the objective changes. Interior-point solvers such as
-MOSEK~\cite{mosek} handle them one at a time. We pursue five contributions:
+MOSEK~\cite{mosek} handle them one at a time. We pursue six contributions:
 
 \begin{enumerate}
 \item \textbf{A solver for a fixed feasible set.} One start that is strictly feasible for every objective, its third-order
@@ -78,8 +80,8 @@ MOSEK~\cite{mosek} handle them one at a time. We pursue five contributions:
 \item \textbf{Quantum values, not only upper bounds.} Closed-form duals where no program is needed
   (Section~\ref{sec:closed}), explicit strategies of growing dimension (Section~\ref{sec:chain}), and a census in which every instance ends with a
   two-sided proof (Section~\ref{sec:atlas}).
-\item \textbf{How often qubits fall short.} A census with exact certificates, inequalities that qubits cannot violate at all, and the exact detection
-  efficiency from which qubits violate $I_{3322}$ (Section~\ref{sec:qubits}).
+\item \textbf{How often qubits fall short.} A census with exact certificates, and inequalities that qubits cannot violate at all (Section~\ref{sec:qubits}).
+\item \textbf{Exact detector limits for qubits.} The threshold $3/7$ for an infinite family of inequalities, and bounds that hold for every Bell inequality (Section~\ref{sec:eta}).
 \item \textbf{A batched ADMM for GPUs} with factorization-free PSD projection~\cite{kang2025}, the earlier part of this work.
 \end{enumerate}
 The second contribution is measured, not assumed: on 256 instances per case, raw
@@ -126,9 +128,9 @@ local polytope, not certified quantum values. Falconi~\cite{falconi2026} proves 
 
 Bounds for a fixed local dimension come from semidefinite hierarchies over sampled or analytic moment
 spaces~\cite{navascues2014,navascues2015,navascues2015b}. Inequalities that qubits seem unable to violate, although qutrits do, were found with imperfect
-detectors: Brunner et al.~\cite{brunner2007} located a threshold of about $43\,\%$ numerically, V\'ertesi, Pironio and Brunner~\cite{vertesi2010} report ``strong
-numerical evidence'' at $0.428$, and \cite{navascues2014} an upper bound of \sci{3.7}{-9} there. We found no earlier proof that a qubit value equals the classical one in such a
-case, no exact threshold, and no census of this kind. Kriv\'achy et al.~\cite{krivachy2021} already predict primal and dual certificates of the NPA hierarchy with a neural network, for the question whether a given behaviour is quantum; learned dual bounds for general conic programs are in~\cite{tanneau2024}. The idea of predicting a certificate is therefore not new. Ours treats the optimization of an inequality, with a linear regression, an exact completion and a bound that includes rounding. Naceur et al.~\cite{naceur2025} extract rigorous bounds for noncommutative problems from inexact solutions by rational post-processing.
+detectors: Brunner et al.~\cite{brunner2007} located a threshold of about $43\,\%$ numerically, Brunner and Gisin~\cite{brunnergisin2008} about $42.9\,\%$ for $I^3_{4422}$, V\'ertesi, Pironio and Brunner~\cite{vertesi2010} report ``strong
+numerical evidence'' at $0.428$, and \cite{navascues2014} an upper bound of \sci{3.7}{-9} there. That all $I_{NN22}$ are facets is due to Avis and Ito~\cite{avisito2007}; triangular elimination~\cite{avis2005} produces many more families. Bounds on the efficiency for a given inequality follow from the NPA hierarchy~\cite{szangolies2017}. We found no earlier proof that a qubit value equals the classical one in such a
+case, no exact threshold for any of these inequalities, no bound that covers all inequalities, and no census of this kind. Kriv\'achy et al.~\cite{krivachy2021} already predict primal and dual certificates of the NPA hierarchy with a neural network, for the question whether a given behaviour is quantum; learned dual bounds for general conic programs are in~\cite{tanneau2024}. The idea of predicting a certificate is therefore not new. Ours treats the optimization of an inequality, with a linear regression, an exact completion and a bound that includes rounding. Naceur et al.~\cite{naceur2025} extract rigorous bounds for noncommutative problems from inexact solutions by rational post-processing.
 The no-signalling argument of \S\ref{sec:closed} uses the binary
 polytope characterized by Jones and Masanes~\cite{jones2005}.
 
@@ -1384,37 +1386,96 @@ qubits cannot violate at all. If $\rho>\kappa$ the statement survives small chan
 where $A_x$, $B_y$, $P_{xy}$ are the probabilities of the first outcomes. It holds for all classical and all two-qubit strategies, with equality at zero, and is violated by $0.0301$ with the state $(3\ket{00}+2\ket{11}+2\ket{22})/\sqrt{17}$ and
 projectors on vectors with entries up to 6 or their complements. Inequalities with coefficients up to 5 exist (\texttt{proofs/qubit\_examples.json.gz}).
 
-\subsection{The detection efficiency of \texorpdfstring{$I_{3322}$}{I3322} for qubits}\label{sec:eta}
-Let Alice's detector be perfect and Bob's have efficiency $\eta$, with lost particles counted as the second outcome. Then~\cite{vertesi2010}
-\begin{multline*}
- I_{3322}(\eta)=-\tfrac1\eta P(A_1)-P(B_2)-P(B_3)+P(A_1B_1)+P(A_1B_2)+P(A_1B_3)\\+P(A_2B_2)+P(A_3B_3)-P(A_2B_1)-P(A_3B_1)-P(A_3B_2)\ \le\ 0
-\end{multline*}
-for local models, and no quantum strategy violates it for $\eta\le1/3$, since $P(A_1B_y)\le P(A_1)$ and the other terms sum to at most zero. Three-dimensional systems come arbitrarily close to $1/3$~\cite{vertesi2010}.
+That qubits reach only the classical value also happens for a known inequality with an imperfect detector (Figure~\ref{fig:qubits}); there the exact limit can be proven, which is the subject of the next section.
+\begin{figure}[t]\centering
+\includegraphics[width=\textwidth]{qubits}
+\caption{Left: best violation of $I_{3322}(\eta)$ found by a floating-point search over explicit strategies; the limit $3/7$ for qubits is proven. Right: certified gaps of the inequalities in the first three rows of Table~\ref{tab:qubits} whose quantum value qubits do not reach.}\label{fig:qubits}
+\end{figure}
+
+%======================================================================
+\section{How bad may a detector be?}\label{sec:eta}
+%======================================================================
+Alice's detector is perfect, Bob's has efficiency $\eta$, and a lost particle counts as ``no first outcome''; no fair sampling is assumed. Qubits means Schmidt number at most two, in any dimension, with shared randomness. The full proofs are in
+\texttt{docs/detector\_limits.md}; here we give the statements and the argument for the first.
+
+\subsection{An inequality for every binary tree}
+Take a rooted binary tree with $N$ leaves. Leaf $i$ is a setting of Bob with first outcome $B_i$. Alice has an anchor $A$ and a test $A_v$ for every inner node $v$, which answers \emph{left} ($A_v=1$) or \emph{right}. Put
+\begin{equation}\label{eq:tree}
+ J=\sum_iP(AB_i)-\sum_v\Bigl[\sum_{i\text{ left of }v}P(\bar A_vB_i)+\sum_{i\text{ right of }v}P(A_vB_i)\Bigr]\ \le\ \frac{P(A)}\eta ,
+\end{equation}
+with the probabilities of ideal detectors. This is a Bell inequality: if $k\ge1$ of the $B_i$ occur, $k-1$ inner nodes have one on each side, and each of these costs at least one. The caterpillar tree gives $I_{NN22}$, with $I_{3322}$ for $N=3$, and the balanced tree
+with four leaves $I^3_{4422}$~\cite{brunnergisin2008}. All 46 shapes with $3\le N\le8$ are facets of the local polytope.
 \begin{theorem}\label{thm:eta}
-States of Schmidt number at most two violate $I_{3322}(\eta)\le0$ if and only if $\eta>3/7$.
+For every tree with $N\ge3$ leaves, states of Schmidt number at most two violate~\eqref{eq:tree} if and only if $\eta>3/7$.
 \end{theorem}
 \begin{proof}
-\emph{Violation above $3/7$.} Put $J=I_{3322}(\eta)+P(A_1)/\eta$, which does not depend on $\eta$; a violation means $J/P(A_1)>1/\eta$. Take the state $\ket{00}+r^2\ket{11}$ (normalized) and projectors on
-$a_1=(0,1)$, $a_2=(-1,1)$, $a_3=(1,r)$, $b_1=(r^2/3,1)$, $b_2=(-r^2/3,1)$, $b_3=(r,1)$. A direct computation gives
-\[
- \frac73-\frac J{P(A_1)}=\frac{\frac{25}9r^2+\frac4{27}r^4+\frac7{27}r^6}{(1+r^2)(1+\frac19r^4)}\le\frac{25}9r^2,
-\]
-so $J/P(A_1)>1/\eta$ for small $r$ whenever $1/\eta<7/3$.
+\emph{Rays.} $J-P(A)/\eta$ is affine in the state and the effects, so let the state be pure and $A$, $A_v$ projections. Alice then has a reduced state $\rho$ on $\mathbb C^2$, and $B_i$ leaves her with $G_i$, $0\le G_i\le\rho$. Leaf $i$ is charged $Q_i$, the sum of $1-A_v$ or $A_v$ over the nodes above it, and
+$J=\sum_i\tr(A-Q_i)G_i$. Let $A=uu^*$ and $p=P(A)$. Replacing $G_i$ by $G_iuu^*G_i/(u^*G_iu)\le G_i$ keeps $\tr AG_i$ and does not raise the charge. In a basis ending in $u$ this is $\alpha_ip\,w_iw_i^*$ with $w_i=(z_i,1)$ and $\alpha_i\in[0,1]$, so $J\le p\sum_i\max(0,1-w_i^*Q_iw_i)$. If $A=1$, the two
+parts of the tree at the root see the anchors $P$ and $1-P$ for a projection $P$, and the bounds for these add up; $A=0$ gives $J\le0$.
 
-\emph{No violation up to $3/7$.} Since $P(A_1)\ge0$, it suffices to treat $\eta=3/7$. For each of the 13 cases the file \texttt{proofs/i3322\_efficiency.json} contains an integer matrix $T$ and a rational positive definite
-$H$ such that $3I_{3322}(3/7)+\sum_{ij}(THT^\top)_{ij}w_i^*w_j$ is identically a constant, zero or negative; a program with exact arithmetic checks both properties.
+\emph{One function for all subtrees.} For $Q=\bigl(\begin{smallmatrix}a&b\\\bar b&c'\end{smallmatrix}\bigr)\succeq0$ let $D=|b|^2/a$ and $c=c'-D$, and
+\[
+ \Psi(Q)=\max\Bigl(0,\ 1-c,\ 1+\frac1{1+2a}-2c-\frac D{1+a}\Bigr).
+\]
+The second entry is the best value $1-w^*Qw$ of a leaf with the charge $Q$, the third bounds the best value of a pair of leaves. Both are suprema of functions $\text{const}-\tr QX$ with $X\succeq0$, so $\Psi$ does not grow with $Q$. The central step is
+\begin{equation}\label{eq:step}
+ \Psi(Q+P)+\Psi(Q+1-P)\le\Psi(Q)\qquad\text{for every projection }P\text{ if }\tr Q\ge1 .
+\end{equation}
+If one term is zero, this is monotonicity, and two leaves are a pair. The two cases that remain are quadratic in $b/a$, with a multiplier $\max(0,\frac{1-a}2)$ for the condition $\tr Q\ge1$. They reduce to twelve polynomial inequalities in two variables on the unit square, proven by nonnegative Bernstein
+coefficients on at most six boxes each. By induction a subtree with the extra charge $Q$, $\tr Q\ge1$, is worth at most $\Psi(Q)$.
+
+\emph{The root} has $Q=0$. A constant test leaves a smaller tree. A test of rank one charges $P$ to one side and $1-P$ to the other, and with $x=P_{11}$
+\[
+ \Psi(P)=1+\frac{2x^2}{(1+x)(1+2x)},\qquad \frac73-\Psi(P)-\Psi(1-P)=\frac{5x(1-x)(2x-1)^2}{3(1+x)(1+2x)(2-x)(3-2x)}\ge0 .
+\]
+So $J\le\frac73P(A)$, and nothing is violated for $\eta\le3/7$.
+
+\emph{Above $3/7$.} Three leaves, one on each side of a lower node and one on the other side of a node above it, form $I_{3322}$; set the other $B_i=0$. The state $\ket{00}+r^2\ket{11}$ and projectors on
+$a_1=(0,1)$, $a_2=(-1,1)$, $a_3=(1,r)$, $b_1=(r^2/3,1)$, $b_2=(-r^2/3,1)$, $b_3=(r,1)$ give
+\[
+ \frac73-\frac J{P(A)}=\frac{\frac{25}9r^2+\frac4{27}r^4+\frac7{27}r^6}{(1+r^2)(1+\frac19r^4)}\le\frac{25}9r^2 .\qedhere
+\]
 \end{proof}
-The certificates are exact because of facial reduction. At the threshold the dual matrix must vanish on the word vectors of all optimal strategies, eight deterministic points and limits of others, so a rounded one is never positive semidefinite. Its numerical
+The checker \texttt{proofs/verify\_trees.py} needs the standard library only and runs in 0.2\,s. For $I_{3322}$ there is a second, independent proof by 13 exact sums of squares (\texttt{proofs/verify\_threshold.py}). Its certificates are exact because of facial reduction. At the threshold the dual matrix must vanish on the word vectors of all optimal strategies, eight deterministic points and limits of others, so a rounded one is never positive semidefinite. Its numerical
 kernel, of dimension 19 on the 52 rows, has a reduced echelon form whose entries are multiples of $1/6$; $T$ spans the orthogonal complement, and the linear conditions on $H$ are solved exactly by $p$-adic lifting next to the numerical solution
 (\texttt{certify/sos.py}). The whole proof has 35\,kB. Below the threshold the kernel has dimension 16 and entries $0,\pm1,\pm2$. Multiplied by 3, the inequality at $\eta=3/7$ has only the coefficients 3 and 7, and a qutrit strategy with Schmidt
 coefficients $(3,3,1)$ and integer vectors with entries up to 4 violates it by $4061/702525$.
 
-The value has a simple origin, which explains the family but is not part of the proof. Let $t=r^2$ be the amplitude of $\ket{11}$. To leading order $P(A_1)=t^2$ and the three terms $P(A_1B_y)$ give $3t^2$. With $B_1$, $B_2$ on $(xt,1)$, $(yt,1)$, $A_3$ close to $(1,0)$ and
-$A_2$ on $(-\alpha,\beta)$, $p=\alpha^2$, $q=\beta^2=1-p$, the other terms cost $t^2[x^2+(\beta-\alpha x)^2+y^2+(\alpha+\beta y)^2]$; the best $x$, $y$ leave $\bigl(\frac q{1+p}+\frac p{1+q}\bigr)t^2$, and the minimum over $p$ is $\frac23t^2$, at $p=\frac12$.
-Hence $1/\eta=3-\frac23=\frac73$. Qutrits avoid this cost (Figure~\ref{fig:qubits}).
+
+
+Not every inequality is a tree. In $I^2_{4322}$~\cite{brunnergisin2008} three events of Bob are compared in pairs, and three columns can cost less that way.
+\begin{theorem}\label{thm:triangle}
+Qubits violate $I^2_{4322}$ if and only if $\eta>3/7$ (\texttt{proofs/verify\_triangle.py}).
+\end{theorem}
+At fixed entanglement the limits are higher. For three sets of integer measurement directions and $\ket{00}+\frac1{10}\ket{11}$ we certify local models of all statistics up to $\eta=0.44497$, $0.43561$ and $0.43371$ for $3\times3$, $4\times3$ and $4\times4$ settings, with a facet violated
+above each (\texttt{proofs/verify\_fixed\_settings.py}). At $\eta=0.45$ these violations survive at most $0.04\,\%$ of white noise.
+
+\subsection{All Bell inequalities at once}
+Statistics that are a mixture of deterministic strategies violate nothing. Both theorems below construct the mixture from a point $\lambda$ on the unit sphere: the density $4\max(0,n\cdot\lambda)$ with the answer $[a\cdot\lambda>0]$ imitates a qubit with Bloch vector $n$~\cite{gisingisin1999,renner2023}.
+\begin{theorem}\label{thm:strong}
+If Alice's reduced Bloch vector has length $r$, her measurements have two outcomes and Bob's are arbitrary, all statistics including the no-click events are local for
+\[
+ \eta\le\frac{1-r}{I(r)-r},\qquad I(r)=1+\frac{1-r^2}r\operatorname{artanh}r ,
+\]
+for any number of settings. This is at least $3/7$ for $r\le1-1/\sqrt2$, that is $t\ge0.740$ for $\ket{00}+t\ket{11}$.
+\end{theorem}
+\begin{theorem}\label{thm:weak}
+Fix finitely many projections of Alice and finitely many $z_y$, and let Bob's measurement $y$ on $\ket{00}+t\ket{11}$ be the projection on $(tz_y,1)$ and its complement. If $\eta\le2/5$, all statistics including the no-click events are local for all sufficiently small $t$.
+\end{theorem}
+For every $\eta>3/7$ a tree inequality is violated in the regime of Theorem~\ref{thm:weak}. So for weak entanglement in this regime the limit of \emph{all} inequalities together lies between $0.4$ and $0.4286$. The model uses the density $\frac25h$ with $h=\frac14(9+4u+3u^2)$, $u$ the component of $\lambda$ along the anchor state, and needs
+\[
+ \bigl\langle\min\bigl(h(u),\,4\max(0,\,2r\sqrt{1-u^2}\cos\varphi+(1-r^2)u)\bigr)\bigr\rangle\ge1\qquad(r\ge0),
+\]
+which holds with equality for $r\to0$ and $r\to\infty$; \texttt{proofs/verify\_floor.py} proves it with exact polynomials.
+
+\paragraph{A conjecture.} We conjecture that $3/7$ is the limit for every state of Schmidt number two and every inequality with two outcomes for Alice. For $t\to0$ a Bell inequality becomes a small linear program, and alternating it with the best measurements came within $10^{-3}$ of $7/3$ in 876 of 10\,436 starts, with up to 8 and 10 settings,
+and never above it; 3\,181 starts at fixed $t$ gave nothing above it either. That is no proof, and nothing is proven for $1-1/\sqrt2<r<1$ and arbitrary inequalities.
+
+\paragraph{Larger dimension.} With columns $(z_i,1)\in\mathbb C^d$ the same inequalities go lower: $\eta=3/(3N-2)$ is approached for $d=N-1$, and explicit integer columns prove $1/\eta>3.41901$, $4.42369$ and $5.42369$ for $d=3,4,5$ (\texttt{proofs/verify\_columns.py}). Upper bounds for $d\ge3$ are open.
 \begin{figure}[t]\centering
-\includegraphics[width=\textwidth]{qubits}
-\caption{Left: best violation of $I_{3322}(\eta)$ found by a floating-point search over explicit strategies; the limit $3/7$ for qubits is proven. Right: certified gaps of the inequalities in the first three rows of Table~\ref{tab:qubits} whose quantum value qubits do not reach.}\label{fig:qubits}
+\includegraphics[width=\textwidth]{detector}
+\caption{Left: best efficiency found for $\ket{00}+t\ket{11}$ over all inequalities with $4\times4$ and $5\times5$ settings (floating-point search, so the true limits can be lower), and what is proven: below the curve of Theorem~\ref{thm:strong} no inequality with any number of settings is violated. The marks at $t=0$ are the limits of Theorems~\ref{thm:eta}
+and~\ref{thm:weak}. Right: the largest $1/\eta$ found for each of the 46 tree shapes with all leaves in use; Theorem~\ref{thm:eta} proves the line.}\label{fig:detector}
 \end{figure}
 
 %======================================================================
@@ -1449,6 +1510,8 @@ Hence $1/\eta=3-\frac23=\frac73$. Qutrits avoid this cost (Figure~\ref{fig:qubit
   through the screening stage; above level~2 only the instances that need it were solved. The closed form and the chain strategies are written for 3322.
 \item \textbf{LP solver timings} (Table~\ref{tab:lp}) are not yet in the run log.
 \item \textbf{The census of \S\ref{sec:qubits}} rests on integer certificates for the 399 selected instances and on the floating-point certificates of the atlas for all others. It speaks about two families of random objectives and one tolerance.
+\item \textbf{The theorems of \S\ref{sec:eta}} combine a written argument with exact programs for its finite parts. Nobody outside the project has reviewed the argument. The efficiencies there assume a perfect detector for Alice, and the violations near the limit are
+  far too small for an experiment.
 \item \textbf{Novelty.} The literature search was targeted, not systematic. Batched solution of PSD problems with one sparsity pattern exists~\cite{moreau}.
 \end{itemize}
 

@@ -900,6 +900,30 @@ Started from an external work order; its claims were reproduced with an independ
   the Tsirelson rows. No stored result used that configuration: the atlas starts at 1+AB and the logged census with walls goes to level 2.
 - **NumPy 1.** `popcount` used `np.bitwise_count` (NumPy 2); it now counts with `np.unpackbits`.
 
+### 2027-01-01 · Round 4: exact detector limits for two qubits
+
+Started from an external work order with a proof for I_NN22 and two more inequalities. Every step was checked by hand, in floating point and with new exact programs before use.
+
+- **Trees** (`proofs/verify_trees.py`): one function of a 2x2 charge matrix replaces the separate arguments for lists of 2, 3, 4 and at least 5 columns, and proves the limit 3/7 for every binary tree instead of two shapes. The earlier argument for I_NN22 stays as a test.
+- **Triangle** (`proofs/verify_triangle.py`): the work order's proof, with sign certificates of our own.
+- **Every inequality** (`proofs/verify_floor.py`): the sphere model at 3/7 for r <= 1 - 1/sqrt(2) (the work order had 1/4), and the limit 2/5 for weak entanglement, which is not in the work order.
+- **Fixed settings**: the three efficiencies of the work order were reproduced to 12 digits from the rays alone, with the same numbers of deterministic points.
+
+**Problems met, and what they changed**
+
+| Problem | Effect |
+|---|---|
+| Columns that run to 1e8 gave "values" up to 4.3 in doubles | the searches bound the columns; exact checks use integers |
+| Two stop rules of the numerical test fired | both were rounding, confirmed with 60 digits |
+| The search at fixed t missed the known 4x4 strategy | it now starts from solutions of the limit t -> 0 and finds it |
+
+**Not done from the work order**
+
+| Item | Reason |
+|---|---|
+| A generator for multipliers of the I_NN22 proof | the tree theorem needs none |
+| New speed comparisons | no solver was changed |
+
 ---
 
 ## Open issues
