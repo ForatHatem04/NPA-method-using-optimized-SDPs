@@ -836,6 +836,36 @@ values certified. True count: 219 with an advantage, 3874 without, 3 open. So 51
 - A bug found on the way: after the FP32 phase the dual residual can be 1e-3, and the stop test at a target counted it once although the
   certificate may lose it in every direction. 2 of 300 instances stopped without a proof (the certificate rejected them). The test now counts it fully.
 
+### 2026-12-31 (night) · Round 2: no open instance, exact proofs, 1.4 to 2.3 times the first kernel
+
+Started from an external review of `03ade91`; every claim was reproduced before use, and the ones that did not survive are in the last table.
+
+- **Atlas**: 25.7, 6.4 and 1.8 s per million (70.3, 29.0 and 25.8 s for the first version in the same session), 0 open instead of 83, 3 and 2.
+  Closed-form duals, `n = 52` before larger strategies, chain strategies, `3+AABB` as the last level. Random starts now follow the seed of the instance; before, they
+  depended on its position in the batch, so another chunk size gave other strategies. `--schedule round1` keeps the old order of stages.
+- **Kernel**, certified bounds/s against the first version, three paired rounds: 2.3, 1.5, 1.4, 1.6 and 2.0 times at n = 7, 16, 28, 52 and 88.
+  Against MOSEK 7.6, 4.7, 2.9, 3.1 and 2.5. At n = 88 a pilot also gave MOSEK 2 and 10 threads per task; one was fastest.
+- **Why n = 88 scaled badly**: LAPACK runs on matrix units that the threads share. Ten threads factor 3,030 FP64 matrices of order 867 per second, one thread 1,533. In FP32 it is
+  10,753, so an FP32 phase up to a gap of 0.1 pays with all cores busy.
+- **Fixed**: the rounding constant of `strategy_points` counted too few additions for local dimension above about 10 (never used there before; it holds for every dimension now);
+  `open_cases` reported the best bound so far as "level2"; "1+AB exact" in the first atlas files means "not separated from level 2", now `compare` says equal,
+  apart or undecided; certificates refuse row sets that lack the identity or a parent word.
+- **Checked on the new kernel**: 271,632 lattice intervals (30 s, 0 contradictions with the stored ones), 3,000,000 atlas intervals (0), 1,200 masked instances (100 % valid),
+  1,040 instances against MOSEK at tolerance 1e-9 (0 below our lower bounds).
+- Not done: the third-order start in the JAX version and a new T4 run; a server CPU; A100 and H100.
+
+**Tried and dropped** (measured, all on the M4):
+
+| Idea | Result |
+|---|---|
+| Quadratic start from a stored bank of 135 matrices | works, but order 3 computed with H⁻¹ saves more and needs no bank |
+| Orders 4 and 6 of the same series | worse than order 3 at n = 16 to 52 |
+| FP32 to a smaller gap when a target is given | more iterations at every size, and 17 to 33 stops of 12,540 that the certificate rejects at n = 16 |
+| Spreading the FP32 dual residual over each group before FP64 | 14.5 instead of 9.9 iterations at n = 88: the correction is larger than the smallest eigenvalue of Z |
+| Nesterov-Todd in FP64 at n = 16 | 7 % slower than HKM: the eigendecomposition costs more than the half matrix saves |
+| Certificate without an eigenvalue, in NumPy | no gain at n = 16, slower at 28; the native certificate replaced it |
+| Chain strategies with a diagonal state only | close 15 of 184 hard rows where the moving basis closes 69 |
+
 ---
 
 ## Open issues

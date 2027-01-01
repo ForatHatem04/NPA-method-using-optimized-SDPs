@@ -1,0 +1,72 @@
+{
+ "level": "2",
+ "lam": 0.25,
+ "objectives": 2000,
+ "candidates": 21,
+ "by_relative_delta": {
+  "0.001": {
+   "level_1_suffices": 778,
+   "others": 1222,
+   "status_of_others": {
+    "none": 1198,
+    "core": 23,
+    "open": 1
+   },
+   "size_of_the_smallest_set": {
+    "1": 12,
+    "2": 10,
+    "3": 1
+   },
+   "rows_that_matter_alone": 0.35924713584288054
+  },
+  "0.0001": {
+   "level_1_suffices": 686,
+   "others": 1314,
+   "status_of_others": {
+    "none": 1280,
+    "core": 33,
+    "open": 1
+   },
+   "size_of_the_smallest_set": {
+    "1": 16,
+    "2": 9,
+    "3": 7,
+    "4": 1
+   },
+   "rows_that_matter_alone": 0.454337899543379
+  },
+  "1e-05": {
+   "level_1_suffices": 651,
+   "others": 1349,
+   "status_of_others": {
+    "none": 1309,
+    "core": 38,
+    "open": 2
+   },
+   "size_of_the_smallest_set": {
+    "1": 17,
+    "2": 11,
+    "3": 8,
+    "4": 1,
+    "21": 1
+   },
+   "rows_that_matter_alone": 0.514455151964418
+  },
+  "1e-06": {
+   "level_1_suffices": 642,
+   "others": 1358,
+   "status_of_others": {
+    "none": 1315,
+    "core": 43
+   },
+   "size_of_the_smallest_set": {
+    "1": 16,
+    "2": 13,
+    "3": 9,
+    "4": 2,
+    "21": 3
+   },
+   "rows_that_matter_alone": 0.5522827687776142
+  }
+ }
+}
