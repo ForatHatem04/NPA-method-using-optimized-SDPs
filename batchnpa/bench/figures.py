@@ -145,6 +145,43 @@ def qubits(plt):
     _save(fig, "qubits")
 
 
+def detector(plt):
+    """Best efficiencies found by bench.detector against what docs/detector_limits.md proves, and the tree shapes."""
+    rows = [json.loads(x) for x in (ROOT / "round4/detector/curve.jsonl").read_text().splitlines()]
+    best = {}
+    for r in rows:
+        best[r["t"]] = max(best.get(r["t"], 0), r["best"])
+    t = np.array(sorted(best))
+    fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 4.1), gridspec_kw={"wspace": 0.28, "width_ratios": [1.25, 1]})
+    x = np.linspace(1e-4, 1, 600)
+    r = (1 - x * x) / (1 + x * x)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        full = np.where(r > 1e-6, 1 + (1 - r * r) / r * np.arctanh(r), 2)
+    proven = (1 - r) / (full - r)
+    a.fill_between(x, 0, proven, color=SEQ[0], lw=0)
+    a.plot(x, proven, color=BLUE, label="proven: nothing is violated below")
+    a.plot(t, [1 / best[q] for q in t], "-o", color=ORANGE, ms=5, mec="white", mew=1, label="best violation found, up to 5 x 5 settings")
+    a.axhline(3 / 7, color=INK2, lw=1.5, ls=(0, (6, 4)))
+    a.annotate("3/7", (1, 3 / 7), xytext=(4, 0), textcoords="offset points", va="center", color=INK2, fontsize=9)
+    a.plot([0], [2 / 5], "s", color=AQUA, ms=8, mec="white", mew=1, clip_on=False, zorder=5)
+    a.annotate("2/5: proven for\nall inequalities as t \u2192 0", (0, 2 / 5), xytext=(9, -4), textcoords="offset points", va="top", color=INK2, fontsize=9)
+    a.set(xlabel="entanglement t of the state |00> + t|11>", ylabel="efficiency of Bob's detector", xlim=(0, 1), ylim=(0, 0.8), title="Every Bell inequality, two qubits")
+    a.legend(loc="upper left", fontsize=9)
+    last = {}
+    for q in map(json.loads, (ROOT / "round4/detector/trees.jsonl").read_text().splitlines()):
+        if q["dimension"] == 2 and not q["complex"]:
+            last[q["settings"]] = [w["value"] for w in q["rows"]]
+    for n, v in sorted(last.items()):
+        v = np.sort(v)
+        b.plot(n + 0.33 * np.linspace(-1, 1, len(v)) * (len(v) > 1), v, "o", color=BLUE, ms=6, mec="white", mew=1)
+        b.annotate(str(len(v)), (n, 0.56), ha="center", color=INK2, fontsize=9)
+    b.axhline(7 / 3, color=INK2, lw=1.5, ls=(0, (6, 4)))
+    b.annotate("7/3: proven for every tree", (8.4, 7 / 3), xytext=(0, 5), textcoords="offset points", ha="right", color=INK2, fontsize=9)
+    b.annotate("number of shapes:", (2.45, 0.68), ha="left", color=INK2, fontsize=9)
+    b.set(xlabel="settings N (leaves of the tree)", ylabel="largest 1/efficiency found", ylim=(0.5, 2.6), xlim=(2.4, 8.6), xticks=range(3, 9), title="Tree inequalities with all settings in use")
+    _save(fig, "detector")
+
+
 def validation(plt):
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6), sharey=True, gridspec_kw={"wspace": 0.08})
     for ax, key, title in ((axes[0], "native", "Interior point"), (axes[1], "admm", "ADMM")):
@@ -191,7 +228,7 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     _style(plt)
-    for f in (lattice, regime, round2, qubits, validation, atlas):
+    for f in (lattice, regime, round2, qubits, detector, validation, atlas):
         try:
             f(plt)
             print("ok", f.__name__)

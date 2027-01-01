@@ -4,6 +4,18 @@ Branch `shacker-combined`: Forat's `FT-maths-edge-FHM` plus all five `AS2812` br
 (`maths-edge-audit`, `feature-audit`, `shacker-recheck`, `shacker-hierarchy`, `shacker-fix`), and the
 work below. Data: `results/pasc27/`. All runs: one Apple M4 laptop, 31 December 2026.
 
+**Round 4** (branch `shacker-round4`, data in `results/pasc27/round4/`): exact detector limits for two qubits. All proofs are in [detector_limits.md](detector_limits.md).
+
+1. **Every tree inequality has the limit 3/7.** A rooted binary tree with N leaves gives a Bell inequality with N settings per side; I3322, all I_NN22 and I4422^3 are special cases. Two qubits violate it if and only if eta > 3/7
+   (`proofs/verify_trees.py`, 0.2 s). Round 3 had this for I3322 only.
+2. **The same limit for I4322^2**, which is not a tree (`proofs/verify_triangle.py`).
+3. **Two bounds for every Bell inequality**, by explicit local models (`proofs/verify_floor.py`): none is violated at 3/7 if Alice's reduced Bloch vector is shorter than 1 - 1/sqrt(2), and none at 2/5 in the weak-entanglement
+   limit in which the trees reach 3/7.
+4. **Fixed measurements with both sides exact** at t = 1/10: 0.44497 (3x3), 0.43561 (4x3), 0.43371 (4x4) (`proofs/verify_fixed_settings.py`).
+5. **Open:** 3/7 for every two-qubit state and every inequality. 13,617 searches over all inequalities found nothing better (`bench/detector.py`).
+
+The solvers, the atlas and the census are unchanged, so there are no new speed figures.
+
 **Round 3** (branch `shacker-round3`, data in `results/pasc27/round3/`) adds the question of dimension and a faster atlas.
 
 1. **A theorem.** With one perfect detector and one of efficiency eta, two-qubit states violate I3322 if and only if eta > 3/7. Above: an explicit family of strategies. Below: 13 exact sums of squares

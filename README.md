@@ -9,12 +9,16 @@ multi-threaded kernel, NumPy and JAX versions), and an ADMM that runs the whole 
 
 ![Throughput and time per million values](results/pasc27/figures/round2.png)
 
+![Detector limits for two qubits](results/pasc27/figures/detector.png)
+
 ![Efficiency limit for qubits and the census](results/pasc27/figures/qubits.png)
 
 **Results** (one Apple M4 laptop; details in [docs/PASC27.md](docs/PASC27.md)):
 
-- **Theorem:** with one perfect detector and one of efficiency eta, two-qubit states violate the I3322 inequality if and only if eta > 3/7.
-  The proof is a 35 kB file of integers with a checker that needs only the Python standard library. We found only numerical evidence for a limit near 0.43 in earlier work.
+- **Theorem:** every rooted binary tree defines a Bell inequality (I3322 and all I_NN22 are among them), and with one perfect detector and one of efficiency eta, two qubits
+  violate each of them if and only if eta > 3/7. More settings do not help. The checker needs only the Python standard library and 0.2 s. We found only numerical evidence for limits near 0.43 in earlier work.
+- **For every Bell inequality at once:** strongly entangled qubits (|00> + t|11>, t >= 0.74) violate nothing at eta <= 3/7, and in the limit of weak entanglement in which 3/7 is approached nothing is
+  violated at eta <= 2/5, with any finite number of settings. Proofs: [docs/detector_limits.md](docs/detector_limits.md).
 - **When are qubits not enough?** Of 3,000,000 random (3,3,2,2) inequalities, 358 have a quantum value that exceeds the best two-qubit value by more
   than 1e-4 of the range; for 94 of them qubits reach exactly the classical value and no more. Integer certificates for all 399 cases that needed a search.
 - Quantum values of 3 x 1,000,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
