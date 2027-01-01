@@ -401,7 +401,8 @@ def main(argv=None):
     clock["ties"] = time.perf_counter() - t0
     out = args.out
     out.parent.mkdir(parents=True, exist_ok=True)
-    proof = args.proof or out.with_suffix(".json.gz")
+    named = lambda ext: out.with_name(out.name + ext)                  # names such as mixed0.25 contain a dot
+    proof = args.proof or named(".json.gz")
     with gzip.open(proof, "wt", compresslevel=9) as f:
         json.dump({"rows": rows, "proofs": [r for r, _ in records]}, f, separators=(",", ":"))
     t0 = time.perf_counter()
@@ -424,8 +425,8 @@ def main(argv=None):
            "no_largest_gap_over_R": max((float((x["Q"][1] - x["Q2"][0]) / x["R"]) for x in final if x["claim"] == "NO"), default=None),
            "widest_qubit_interval_over_R": max(float((x["Q2"][1] - x["Q2"][0]) / x["R"]) for x in final),
            "largest_bound_is_a_constant_branch": sum(x["constant_branch"] for x in final), "seconds": clock, "proof_bytes": proof.stat().st_size}
-    out.with_suffix(".json").write_text(json.dumps(res, indent=1) + "\n")
-    with open(out.with_suffix(".csv"), "w", newline="") as f:
+    named(".json").write_text(json.dumps(res, indent=1) + "\n")
+    with open(named(".csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["id", "claim", "dimension_3_suffices", "witness_dimension", "qubits_exactly_classical", "local", "range", "qubit_lower",
                     "qubit_upper", "quantum_lower", "quantum_upper"])

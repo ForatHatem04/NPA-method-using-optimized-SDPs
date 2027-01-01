@@ -16,7 +16,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-SOURCES = [Path(__file__).with_name(f) for f in ("ipm.c", "seesaw.c", "flow.c", "certify.c")]
+SOURCES = [Path(__file__).with_name(f) for f in ("ipm.c", "seesaw.c", "flow.c", "certify.c", "dual_predict.c")]
 HEADERS = [Path(__file__).with_name(f) for f in ("ipm_kernel.h", "ipm_nt.h")]
 COMMON = ["-O3", "-ffp-contract=fast", "-fno-math-errno", "-shared", "-fPIC"]
 TUNING = (["-mcpu=native"], ["-march=native"], [])           # first one the compiler accepts
@@ -74,7 +74,7 @@ def library():
     except OSError:
         return None
     lib.npa_ipm_batch.restype = ctypes.c_int
-    lib.npa_seesaw.restype = lib.npa_flow_3322.restype = lib.npa_certify.restype = ctypes.c_int
+    lib.npa_seesaw.restype = lib.npa_flow_3322.restype = lib.npa_certify.restype = lib.npa_dual_predict.restype = ctypes.c_int
     for name in ("dpotrf", "spotrf", "dsyevd", "ssyevd"):
         setattr(lib, name, _lapack(name))
     return lib

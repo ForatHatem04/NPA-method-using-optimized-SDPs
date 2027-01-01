@@ -9,7 +9,9 @@ upper - lower <= delta (L - L_min), compared with outward rounding (certify.deci
 
   walls       no-signalling and Tsirelson rows and stored results, no SDP (off with --no-walls);
   closed_form the dual certificate that exists when no no-signalling box beats the local bound;
-  sdp_1AB     certified 1+AB bound (n = 16): settles every instance without an advantage;
+  predicted   the dual matrix of level 1+AB guessed by regression and then certified (screen.dual_predict):
+              settles most of the instances for which 1+AB would only prove the local value;
+  sdp_1AB     certified 1+AB bound (n = 16): settles every other instance without an advantage;
   seesaw      a few qubit restarts for the instances that may have one;
   sdp_2       certified level-2 bound (n = 28);
   seesaw+     many qubit restarts for what is still open (one pass at the end, like all stages below);
@@ -21,7 +23,7 @@ upper - lower <= delta (L - L_min), compared with outward rounding (certify.deci
   search+     the same searches against that bound, with many more starts, and random starts in
               dimension 3 and 4.
 
-``--schedule round1`` is the pipeline of the first million-row runs (no closed form, random starts in
+``--schedule round2`` is the same without the predicted stage. ``--schedule round1`` is the pipeline of the first million-row runs (no closed form, random starts in
 dimension 3 and 4 before n = 52, no chains), ``--no-closed-form`` only removes that stage.
 
 Every stage stops an instance as soon as its proof suffices: an SDP when its certified bound falls below
@@ -42,7 +44,7 @@ from pathlib import Path
 
 import numpy as np
 
-STAGES = ["walls", "closed_form", "sdp_1AB", "seesaw", "sdp_2", "seesaw+", "sdp_52", "search", "sdp_3",
+STAGES = ["walls", "closed_form", "predicted", "sdp_1AB", "seesaw", "sdp_2", "seesaw+", "sdp_52", "search", "sdp_3",
           "search+", "sdp_124", "seesaw++"]
 LEVELS = {"sdp_1AB": "1+AB", "sdp_2": "2", "sdp_52": "1+AB+AAB+ABB", "sdp_3": "3", "sdp_124": "3+AABB"}
 #: random-start searches: (local dimension, restarts, iterations)
@@ -149,6 +151,13 @@ class Pipeline:
             self.calls["closed_form"] += len(i)
         return self.mark(i, "closed_form")
 
+    def predicted(self, i):
+        from ..screen import dual_predict
+        if len(i):
+            self.better_upper(i, self.timed("predicted", lambda: dual_predict.upper(self.cg[i], self.threads)), "predicted")
+            self.calls["predicted"] += len(i)
+        return self.mark(i, "predicted")
+
     def sdp(self, i, key):
         if len(i):
             u = self.timed(key, lambda: self.bounds(LEVELS[key], self.cg[i], self.lo[i] + self.rng.eps_lo[i]))
@@ -198,7 +207,7 @@ class Pipeline:
     def run(self, chunk):
         from ..screen.chain import FIRST, LONG, SCHEDULE
         from ..screen.library import settle
-        a, new = self.args, self.args.schedule == "round2"
+        a, new = self.args, self.args.schedule != "round1"
         curve, start = [], time.perf_counter()
         for s in range(0, len(self.cg), chunk):
             i = np.arange(s, min(len(self.cg), s + chunk))
@@ -212,6 +221,8 @@ class Pipeline:
             walls = n - len(i)
             if new and not a.no_closed_form:
                 i = self.closed_form(i)
+            if a.schedule == "round3":
+                i = self.predicted(i)
             solved, self.found = i, []
             i = self.sdp(i, "sdp_1AB")
             i = self.random_starts(i, "seesaw", [(2, a.restarts, a.iters)], 0)
@@ -254,13 +265,15 @@ def main(argv=None):
     p.add_argument("--restarts", type=int, default=6)
     p.add_argument("--iters", type=int, default=40)
     p.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")
-    p.add_argument("--schedule", default="round2", choices=["round2", "round1"])
+    p.add_argument("--schedule", default="round3", choices=["round3", "round2", "round1"])
     p.add_argument("--no-closed-form", action="store_true")
     p.add_argument("--K", default="64,256,1024", help="wall LP sizes")
     p.add_argument("--no-walls", action="store_true")
     p.add_argument("--truth", action="store_true")
     p.add_argument("--tol", type=float, default=1e-8)
     p.add_argument("--repeats", type=int, default=1, help="run the pipeline this often; the times are the median run")
+    p.add_argument("--against", choices=["round2", "round1"], help="also run this schedule on the same objectives, alternating "
+                   "the order, once per repeat; adds both times and the comparison of all intervals to the output")
     p.add_argument("--out", type=Path, default=Path("results/pasc27/atlas"))
     p.add_argument("--label", default="")
     args = p.parse_args(argv)
@@ -290,15 +303,26 @@ def main(argv=None):
         if lvl != "3+AABB":
             bounds(lvl, cg[:1])
     seesaw_native(sc, cg_to_corr(sc, cg[:2])[1])
+    if args.schedule == "round3":
+        from ..screen import dual_predict
+        dual_predict.upper(cg[:64], args.workers)
     pool = None
     if not args.no_walls:                                                   # the wall LPs are Python
         pool = ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn"))
         list(pool.map(abs, range(4 * args.workers)))
     clock.append(time.perf_counter())
-    runs = []
-    for _ in range(max(1, args.repeats)):
-        P = Pipeline(sc, cg, args.seed + np.arange(args.n), bounds, args, None if args.no_walls else Library.empty(sc), pool)
-        runs.append((P, P.run(args.chunk)))
+    runs, other = [], []
+
+    def once(a):
+        t0 = time.perf_counter()
+        P = Pipeline(sc, cg, args.seed + np.arange(args.n), bounds, a, None if args.no_walls else Library.empty(sc), pool)
+        r = P.run(args.chunk)
+        r["with_set_up_s"] = time.perf_counter() - t0
+        return P, r
+    for k in range(max(1, args.repeats)):
+        plan = [(runs, args)] + ([(other, argparse.Namespace(**{**vars(args), "schedule": args.against}))] if args.against else [])
+        for where, a in plan if k % 2 == 0 else plan[::-1]:
+            where.append(once(a))
     walls = [r["wall_s"] for _, r in runs]
     P, res = runs[int(np.argsort(walls)[(len(walls) - 1) // 2])]
     K = Pipeline(sc, s_cg, 2 ** 48 + np.arange(len(s_cg)), bounds, args)    # the known inequalities
@@ -312,7 +336,7 @@ def main(argv=None):
     rel = (P.up - P.lo) / (P.rng.eps_lo / args.delta)
     out = {"family": args.family, "lam": args.lam if args.family == "mixed" else None, "n": n, "seed": args.seed,
            "delta": args.delta, "tol": args.tol, "chunk": args.chunk, "threads": args.workers, "walls": not args.no_walls,
-           "schedule": args.schedule, "closed_form": args.schedule == "round2" and not args.no_closed_form,
+           "schedule": args.schedule, "closed_form": args.schedule != "round1" and not args.no_closed_form,
            "wall_s": res["wall_s"], "wall_s_all_runs": walls, "seconds_per_certified_value": res["wall_s"] / n,
            "not_in_wall_s": {"generate_objectives": clock[1] - clock[0], "start_up": clock[2] - clock[1],
                              "known_inequalities": known["wall_s"]},
@@ -326,6 +350,15 @@ def main(argv=None):
            "best_upper_from": {k: int((P.up_from == j).sum()) for j, k in enumerate(STAGES)},
            "strategy_dimension": {int(k): int(v) for k, v in zip(*np.unique(P.lo_dim, return_counts=True))},
            "open_after_level2": res["open_after_level2"], "curve": res["curve"]}
+    if args.against:
+        Q = other[0][0]
+        out["paired"] = {"schedule": args.against, "wall_s": [r["wall_s"] for _, r in other],
+                         "ratios": [b["wall_s"] / a["wall_s"] for (_, a), (_, b) in zip(runs, other)],
+                         "ratios_with_set_up": [b["with_set_up_s"] / a["with_set_up_s"] for (_, a), (_, b) in zip(runs, other)],
+                         "stage_s": Q.t, "open": int((Q.stage < 0).sum()),
+                         "disjoint_intervals": int(((P.lo > Q.up) | (Q.lo > P.up)).sum()),
+                         "different_advantage_labels": int((P.rng.advantage(P.lo, P.up) != Q.rng.advantage(Q.lo, Q.up)).sum()),
+                         "different_strategy_dimensions": int((P.lo_dim != Q.lo_dim).sum())}
     if args.truth:
         l1, u1 = bounds("1+AB", cg, lower=True)
         l2, u2 = bounds("2", cg, lower=True)
