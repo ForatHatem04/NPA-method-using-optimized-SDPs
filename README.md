@@ -9,18 +9,24 @@ multi-threaded kernel, NumPy and JAX versions), and an ADMM that runs the whole 
 
 ![Throughput and time per million values](results/pasc27/figures/round2.png)
 
+![Efficiency limit for qubits and the census](results/pasc27/figures/qubits.png)
+
 **Results** (one Apple M4 laptop; details in [docs/PASC27.md](docs/PASC27.md)):
 
+- **Theorem:** with one perfect detector and one of efficiency eta, two-qubit states violate the I3322 inequality if and only if eta > 3/7.
+  The proof is a 35 kB file of integers with a checker that needs only the Python standard library. We found only numerical evidence for a limit near 0.43 in earlier work.
+- **When are qubits not enough?** Of 3,000,000 random (3,3,2,2) inequalities, 358 have a quantum value that exceeds the best two-qubit value by more
+  than 1e-4 of the range; for 94 of them qubits reach exactly the classical value and no more. Integer certificates for all 399 cases that needed a search.
 - Quantum values of 3 x 1,000,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
-  in 25.7, 6.4 and 1.8 s, and none stays open. 23, 77 and 93 % of them need no SDP: a closed-form dual proves that the local
-  bound is the quantum value.
+  in 18.5, 4.0 and 1.2 s, and none stays open. 23, 77 and 93 % of them need no SDP: a closed-form dual proves that the local
+  bound is the quantum value. For at least half of the others the dual matrix is predicted by a regression and then certified.
 - 7.6, 4.7, 2.9, 3.1 and 2.5 times more certified bounds per second than MOSEK at n = 7, 16, 28, 52 and 88
   (paired runs, ten threads, MOSEK in the dual form it recommends), from coefficients to certified bounds.
   Values agree: 1,040 instances solved by both at tolerance 1e-9, none of MOSEK's bounds below our proven lower bounds.
 - All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 30 s.
   Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755, and a theorem that needs 24 programs
   says exactly which subsets reach it.
-- [`proofs/`](proofs/): integer certificates for the 88 hardest inequalities and for that theorem, with two short checkers
+- [`proofs/`](proofs/): integer certificates for these statements and for the 88 hardest inequalities, with short checkers
   that do not use this package.
 - On a Tesla T4 the interior point is 2 to 5 times faster than the ADMM and 8 to 19 times slower than the laptop (FP64 is slow on a T4,
   and the GPU version does not have the third-order start and the Nesterov-Todd direction yet).
@@ -159,6 +165,14 @@ kernel is compiled on first use with the system compiler.
 upper bounds for 3322 in 0.014 us each; they equal the local bound whenever no no-signalling box beats it. Lower bounds come from explicit
 strategies: random see-saw starts in dimension 2 to 4, then strategies of dimension 8 to 40 grown from the I3322 chain.
 `certify/decide.py` compares such intervals with outward rounding.
+
+**Predicted duals** (`screen/dual_predict.py`). Level 1+AB proves "the quantum value is the local value" through a 15 x 15 matrix with 63 free entries. A ridge regression
+guesses them, the other entries follow exactly, and the result goes through the usual certificate, so a wrong guess can only cost time. It makes the atlas 1.44, 1.55 and 1.38 times faster
+in paired runs, without changing one decision.
+
+**Two-qubit bounds** (`builder/pauli.py`, `solvers/qubit.py`, `certify/sos.py`, `bench/dimension.py`). A projector on a qubit is 0, 1 or of rank one, so 13 cases cover all two-qubit strategies: twelve
+with a constant measurement (ordinary NPA levels) and one with six reflections that satisfy S_i S_j + S_j S_i = 2 g_ij. Exact statements use sums of squares on a face,
+where the numerical kernel of the dual is recognized as simple fractions and the rest is solved exactly.
 
 **Row masks** (`builder/masks.py`). `solve(..., mask=m)` restricts instance i to the rows with
 `m[i, j] = True`, in both solvers and in the certificate, so one batch can hold relaxations of

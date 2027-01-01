@@ -22,11 +22,13 @@
 \newcommand{\psd}{\mathbb{S}^n_{+}}
 \newcommand{\tr}{\operatorname{tr}}
 \newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newcommand{\ket}[1]{|#1\rangle}
 
 \title{BatchNPA: Throughput-Oriented, Certified NPA Bounds\\for Batches of Bell Inequalities\\[4pt]
 \large Technical report of results to date (development snapshot)}
-\author{Forat Hatem \and Ahmed Shacker Helmi\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}\\ \small branch \texttt{shacker-combined}}
-\date{31 December 2026}
+\author{Forat Hatem \and Ahmed Shacker Helmi\\ \small\texttt{github.com/ForatHatem04/NPA-method-using-optimized-SDPs}\\ \small branch \texttt{shacker-round3}}
+\date{1 January 2027}
 
 \begin{document}
 \maketitle
@@ -41,11 +43,16 @@ with all rounding errors included, so the solver and its FP32 iterations need no
 timed from the coefficients to the certified bounds.
 
 With explicit strategies as lower bounds, the quantum values of $3\times10^6$ random $(3,3,2,2)$ inequalities are certified to $10^{-4}$ of
-their range in 25.7, 6.4 and 1.8\,s, and none stays open. For 23.4\,\%, 77.4\,\% and 93.3\,\% of them
+their range in 18.5, 4.0 and 1.2\,s, and none stays open. For 23.4\,\%, 77.4\,\% and 93.3\,\% of them
 no semidefinite program is needed: whenever no no-signalling box beats the local bound, the dual is a closed-form
-combination of 33 projectors. An earlier run had left 88 instances open; strategies of local dimension 8 to 36 grown from the known $I_{3322}$
+combination of 33 projectors. For at least half of the others a regression predicts the dual matrix, which is then certified like that of a solver. An earlier run had left 88 instances open; strategies of local dimension 8 to 36 grown from the known $I_{3322}$
 family settle all of them, with integer certificates that a short independent program checks. For $I_{3322}$ itself we certify the value of all $2^{21}$ moment
 subsets between levels 1 and 2, and prove from 24 programs that a subset reaches level~2 (to $10^{-7}$) if and only if it contains one set of 16 words.
+
+The certified values answer a question about dimension. Of these $3\times10^6$ inequalities, 358 have a quantum value that exceeds the
+best value of two qubits by more than $10^{-4}$ of the range, all others do not, and for 94 of the 358 qubits reach \emph{exactly} the
+classical value: every violation then certifies entanglement of Schmidt number at least three. The 399 instances that the atlas did not settle by itself have integer certificates. The same method proves a theorem on a known
+inequality: with one perfect detector and one of efficiency $\eta$, qubits violate $I_{3322}$ if and only if $\eta>3/7$; in earlier work we found only numerical evidence for a threshold near $0.43$.
 
 The report also keeps the earlier results on a batched ADMM in reduced precision: factorization-free projections, compaction, measurements on NVIDIA T4, L4 and
 A100, the failure rate of raw solver outputs, and certificate reuse. For problems of this size the interior-point method has replaced it.
@@ -61,7 +68,7 @@ Bell inequality by a sequence of SDPs. Many tasks need such bounds for
 \emph{many} inequalities: surveys of random or structured Bell expressions,
 parameter sweeps, and dataset generation. In these tasks every SDP has the
 same structure and only the objective changes. Interior-point solvers such as
-MOSEK~\cite{mosek} handle them one at a time. We pursue four contributions:
+MOSEK~\cite{mosek} handle them one at a time. We pursue five contributions:
 
 \begin{enumerate}
 \item \textbf{A solver for a fixed feasible set.} One start that is strictly feasible for every objective, its third-order
@@ -71,6 +78,8 @@ MOSEK~\cite{mosek} handle them one at a time. We pursue four contributions:
 \item \textbf{Quantum values, not only upper bounds.} Closed-form duals where no program is needed
   (Section~\ref{sec:closed}), explicit strategies of growing dimension (Section~\ref{sec:chain}), and a census in which every instance ends with a
   two-sided proof (Section~\ref{sec:atlas}).
+\item \textbf{How often qubits fall short.} A census with exact certificates, inequalities that qubits cannot violate at all, and the exact detection
+  efficiency from which qubits violate $I_{3322}$ (Section~\ref{sec:qubits}).
 \item \textbf{A batched ADMM for GPUs} with factorization-free PSD projection~\cite{kang2025}, the earlier part of this work.
 \end{enumerate}
 The second contribution is measured, not assumed: on 256 instances per case, raw
@@ -113,7 +122,14 @@ $I_{3322}$. Recent preprints prove that no finite dimension attains the quantum 
 $I_{3322}$~\cite{pauwels2026,douglas2026} and enclose that value to 55 digits~\cite{krohn2026}. We do not improve on them:
 our intervals are $10^{-4}$ of the range wide, but they are for arbitrary objectives. Facets of the scenario with four
 settings are listed in~\cite{cruzeiro2018}, and \cite{staufenbiel2026} samples facets of larger scenarios; both concern the
-local polytope, not certified quantum values. The no-signalling argument of \S\ref{sec:closed} uses the binary
+local polytope, not certified quantum values. Falconi~\cite{falconi2026} proves that local dimensions three and four do not beat qubits on $I_{3322}$ itself, and Coladangelo~\cite{coladangelo2026} that no finite dimension attains its maximum.
+
+Bounds for a fixed local dimension come from semidefinite hierarchies over sampled or analytic moment
+spaces~\cite{navascues2014,navascues2015,navascues2015b}. Inequalities that qubits seem unable to violate, although qutrits do, were found with imperfect
+detectors: Brunner et al.~\cite{brunner2007} located a threshold of about $43\,\%$ numerically, V\'ertesi, Pironio and Brunner~\cite{vertesi2010} report ``strong
+numerical evidence'' at $0.428$, and \cite{navascues2014} an upper bound of \sci{3.7}{-9} there. We found no earlier proof that a qubit value equals the classical one in such a
+case, no exact threshold, and no census of this kind. Kriv\'achy et al.~\cite{krivachy2021} already predict primal and dual certificates of the NPA hierarchy with a neural network, for the question whether a given behaviour is quantum; learned dual bounds for general conic programs are in~\cite{tanneau2024}. The idea of predicting a certificate is therefore not new. Ours treats the optimization of an inequality, with a linear regression, an exact completion and a bound that includes rounding. Naceur et al.~\cite{naceur2025} extract rigorous bounds for noncommutative problems from inexact solutions by rational post-processing.
+The no-signalling argument of \S\ref{sec:closed} uses the binary
 polytope characterized by Jones and Masanes~\cite{jones2005}.
 
 What distinguishes this work is the combination: many \emph{independent} NPA
@@ -389,6 +405,22 @@ Nine greedy steps, each as large as the cuts through the remaining columns allow
 matrix: for \emph{any} weights $w_r\ge0$ let $q=c+\sum_rw_rT_r$, with $T_r$ the integer coefficients of projector $r$ in the 16
 monomials; since each monomial lies in $[0,1]$, $c\le q_0+\sum_{k\ge1}\max(q_k,0)$, evaluated with a rounding bound. This takes $0.014\,\mu$s per objective on ten threads,
 against about $20\,\mu$s for the SDP at $1{+}AB$. The general matrix certificate accepts the same instances (tested).
+
+\subsection{Predicted duals}\label{sec:predict}
+Most of the remaining programs only prove that the quantum value is $L$. Their primal optimum is known; what is missing is a matrix $Z\succeq0$ of order 15 with
+$L-c=v^\top Zv$, $v=(D_i,E_j,D_iE_j)$. The 15 numbers $(a,b,-h)$ fix 57 sums of its entries and leave 63 free. Ridge regression on 804 features of these numbers
+(themselves, $|h|$, $x/\sqrt{|x|+0.01}$ and all products) predicts the 63, the others follow exactly, and if $Z$ is positive definite it becomes a dual matrix that
+goes through the usual certificate. The problem is invariant under the 72 permutations of inputs and parties, so the numbers are sorted first, which raises the hit rate by $15\,\%$. There is one model for
+each of eight clusters and a global one; three of them are tried in turn. Training takes 20\,s on 216\,541 solved programs with seeds that no experiment uses. On ten threads a prediction with its
+certificate costs $1.2\,\mu$s, against about $20\,\mu$s for the program. A wrong prediction costs time and nothing else. Level~1 alone gives a test without any free
+parameter, the matrix $\bigl(\begin{smallmatrix}\operatorname{diag}a&-h/2\\-h^\top/2&\operatorname{diag}b\end{smallmatrix}\bigr)\succeq0$; the predictor covers almost all of what it finds, so it is not used.
+
+Can such tests become exact? Let $K(S)$ be the cone of objectives that vanish at a fixed deterministic point and are proven nonpositive by the rows $S$, and $N$ the cone of those
+with no no-signalling advantage. Integer certificates (\texttt{proofs/verify\_cones.py}) show
+\[
+ N+K(1)\subsetneq K(1{+}AB)\subsetneq K(2)\subsetneq K(3),
+\]
+each on an open set. So $1{+}AB$ is not the exact description, and a failure to prove $L$ there does not imply a quantum advantage.
 
 \subsection{Strategies of larger dimension}\label{sec:chain}
 Random see-saw starts in dimension 3 and 4 leave instances open that behave like $I_{3322}$. We start instead from its known
@@ -1255,7 +1287,10 @@ Full table, Gaussian & 0.200\,\% [0.192, 0.209] & 93.3\,\% & 11 & 0 & 2 & 1.8\,s
 \bottomrule
 \end{tabular}
 \end{table}
-All three million values are certified, in 33.9\,s together against 125.1\,s before. All $3\,000\,000$ intervals of the two versions intersect, and the three repeats settle every instance at the same stage. Being settled is not the same
+\paragraph{With predicted duals.} The stage of \S\ref{sec:predict} is not part of Table~\ref{tab:atlas}. In three further paired rounds it lowers the times from 26.7, 6.2 and 1.7\,s to
+18.5, 4.0 and 1.2\,s (median ratios 1.44, 1.55 and 1.38) and settles 474\,112, 141\,570 and 32\,849 instances, without changing one decision.
+
+\paragraph{Without them.} All three million values are certified, in 33.9\,s together against 125.1\,s before. All $3\,000\,000$ intervals of the two versions intersect, and the three repeats settle every instance at the same stage. Being settled is not the same
 as deciding the advantage: for 306, 44 and 11 instances the interval, although short enough, contains the threshold. $I_{3322}$, the CHSH liftings and a positivity facet are run as controls of their own and are settled too,
 $I_{3322}$ by a strategy of dimension 36. At $\lambda=0.25$ the $1{+}AB$ programs of the 77\,\% without a closed form take 16.0 of the 25.7\,s. For $\lambda=1$ the violation fraction is 0.99\,\%; the
 $2.5\,\%$ of Table~\ref{tab:lambda} is reproduced on the same 512 instances, which turn out to be an
@@ -1290,6 +1325,99 @@ $21\,\%$ of the ADMM iterations against a cold start, and $24\,\%$ if $\rho$ is 
 instance could move up in place, makes that stage $1.6\times$ slower than in its own shape.
 
 %======================================================================
+\section{When qubits are not enough}\label{sec:qubits}
+%======================================================================
+Let $Q$ be the quantum supremum of an objective and $Q_2$ its maximum over pairs of qubits. A state of Schmidt number at most two is a mixture of pure states that live on
+two-dimensional local supports, and compressing effects to a support keeps the probabilities, so $Q_2$ is also the maximum over all states of Schmidt number at most two,
+with arbitrary two-outcome measurements and shared randomness. We ask whether $Q-Q_2>\delta R$ with $\delta=10^{-4}$.
+
+\paragraph{The atlas answers almost every case.} If the certified interval $[\ell,u]$ of an instance is at most $\delta R$ wide and $\ell$ comes from a deterministic point or a qubit strategy,
+then $Q-Q_2\le u-\ell\le\delta R$. That settles $2\,999\,601$ of the three million instances. That a larger strategy won the search for the other 399 proves nothing: in 41 of them qubits
+do suffice.
+
+\subsection{Thirteen cases}
+A score is affine in each effect, so the optimum is attained by projectors, and on a qubit a projector is $0$, $1$ or of rank one. So $Q_2$ is at most the largest of 13 bounds. In twelve cases one of the six inputs has a
+constant effect; the remaining $(2,3,2,2)$ objective is bounded by ordinary NPA levels. In the last case all six have rank one. Then $S_i=2P_i-1=\vec a_i\cdot\vec\sigma$ with real unit vectors, hence
+\[
+ S_i^2=1,\qquad S_iS_j+S_jS_i=2g_{ij},\quad g_{ij}=\vec a_i\cdot\vec a_j\in[-1,1]\quad\text{within a party},
+\]
+and the parties commute. Every product of reflections is a combination of labels $g^\alpha E_J\otimes E_K$ with $E_J$ the antisymmetrized product of distinct letters, by the rule $S_iE_J=E_{i\wedge J}+\sum_r(-1)^rg_{iJ_r}E_{J\setminus J_r}$.
+Only Hermitian labels enter a real moment matrix, products of two skew factors included, and each has norm at most one. This gives a relaxation without sampling: 141 variables on the 28 rows of level~2 and 373 on the 52 rows of
+$1{+}AB{+}AAB{+}ABB$ (as reflection words). Omitting the twelve constant cases would be wrong: one of them gives the largest bound for 89 of the 399 instances.
+
+\paragraph{Exact decisions.} Dual matrices are rounded to integer factors $G$. A separate program, which reorders letters one by one, expands $c+2^{-2b}\sum_k|\sum_iG_{ik}w_i|^2$. The constant plus the
+absolute values of all other coefficients is an upper bound, whatever $G$ is. Strategies are rounded to integer contractions. All decisions are comparisons of fractions (\texttt{proofs/verify\_dimension.py}, standard library only).
+\begin{table}[t]\centering\small
+\caption{Does the quantum value exceed the qubit value by more than $10^{-4}$ of the range? One million inequalities per row. ``No'' counts the instances that the atlas left to a search; for all not listed the answer is no as well. Of the yes cases, ``tie'': the qubit value is exactly the classical value. ``Three'': local dimension three
+comes within $10^{-4}$ of the range of the quantum value. Samples A and B have seeds from $20\,000\,000$ and $30\,000\,000$; the method was fixed before B was generated. Source: \texttt{round3/dimension/}.}\label{tab:qubits}
+\setlength{\tabcolsep}{4pt}\begin{tabular}{lrrrrr}\toprule
+Sample & yes & no & open & tie & three\\\midrule
+Correlators, $\lambda=0.25$ & 323 & 32 & 0 & 77 & 206\\
+Correlators, $\lambda=1$ & 29 & 6 & 0 & 14 & 25\\
+Full table, Gaussian & 6 & 3 & 0 & 3 & 4\\
+$\lambda=0.25$, sample A & 302 & 42 & 0 & 69 & 178\\
+$\lambda=0.25$, sample B & 293 & 23 & 1 & 67 & 170\\
+\bottomrule
+\end{tabular}
+\end{table}
+Table~\ref{tab:qubits} gives the census: about 300 in a million at $\lambda=0.25$, far fewer with stronger marginals. The largest certified gap is $0.77\,\%$ of the range. Sample A was used to extend the strategy search (two cases were open at first); in sample B one case
+stays open. Counts are for the tolerance $\delta$; smaller gaps are not counted.
+
+\subsection{Exact ties}
+Numerically, qubits often reach just the classical value. Equality needs more than a bound of $10^{-9}$. Write $P_i=b_i+(1-2b_i)D_i$ around a deterministic point $b$ and $p_i=\langle D_i\rangle$.
+\begin{proposition}\label{prop:tie}
+Let $f=c-c(b)+\rho\sum_iD_i$ and suppose that in each of the 13 cases $f+G$ with $G\succeq0$ a sum of squares has (i) for $D_x=1$: a nonpositive absolute bound; (ii) for $D_x=0$: constant term zero; (iii) for six reflections:
+$\sum_m\sigma_mr_m=0$, where $r_m$ is the coefficient of $g^\alpha S_J$ and $\sigma_m=(-1)^{|J|}$. Charge $|r|/2$ to the first and the last letter of each word in (ii), and $2ln_i|r_m|$ to
+each letter $i$ in (iii) if $\sigma_mr_m<0$, with $n_i$ its multiplicity in $m$ and $l=\sum n_i$. If no letter is charged more than $\kappa\le\rho$ in any case, then $\langle c\rangle-c(b)\le-(\rho-\kappa)\sum_ip_i$ for all qubit strategies. In
+particular $Q_2=L=c(b)$.
+\end{proposition}
+\begin{proof}
+(ii) $|\langle D_iMD_j\rangle|\le\sqrt{p_ip_j}\le(p_i+p_j)/2$ for a contraction $M$. (iii) With $U_i=1-2D_i=-S_i$ and $g_{ij}=(S_iS_j+S_jS_i)/2$, $\sigma_mm$ is an average of products $V$ of $l$ of the $U_i$, and
+$1-\operatorname{Re}\langle V\rangle=\frac12\|(V-1)\psi\|^2\le\frac l2\sum\|(U_i-1)\psi\|^2=2l\sum n_ip_i$ by telescoping. Since the signed coefficients cancel, only terms with $\sigma_mr_m<0$ can exceed zero, by at most their charge. The
+strengthened score is affine in each effect, so the reduction to projectors holds for it too.
+\end{proof}
+All 94 candidates among the 358 instances satisfy it; in the other 264 an explicit qubit strategy beats $L$. So 94 is an exact count of inequalities with a quantum advantage above $\delta R$ that
+qubits cannot violate at all. If $\rho>\kappa$ the statement survives small changes of all coefficients, so such inequalities fill an open set. Rounding known ties to integers gives simple examples, for instance
+\begin{multline*}
+ 6P_{00}+7P_{01}+2P_{02}+6P_{10}-6P_{11}+6P_{12}-6P_{20}+3P_{21}+6P_{22}\\ \le\ 7A_0+2A_1+4A_2+6B_0+B_1+7B_2 ,
+\end{multline*}
+where $A_x$, $B_y$, $P_{xy}$ are the probabilities of the first outcomes. It holds for all classical and all two-qubit strategies, with equality at zero, and is violated by $0.0301$ with the state $(3\ket{00}+2\ket{11}+2\ket{22})/\sqrt{17}$ and
+projectors on vectors with entries up to 6 or their complements. Inequalities with coefficients up to 5 exist (\texttt{proofs/qubit\_examples.json.gz}).
+
+\subsection{The detection efficiency of \texorpdfstring{$I_{3322}$}{I3322} for qubits}\label{sec:eta}
+Let Alice's detector be perfect and Bob's have efficiency $\eta$, with lost particles counted as the second outcome. Then~\cite{vertesi2010}
+\begin{multline*}
+ I_{3322}(\eta)=-\tfrac1\eta P(A_1)-P(B_2)-P(B_3)+P(A_1B_1)+P(A_1B_2)+P(A_1B_3)\\+P(A_2B_2)+P(A_3B_3)-P(A_2B_1)-P(A_3B_1)-P(A_3B_2)\ \le\ 0
+\end{multline*}
+for local models, and no quantum strategy violates it for $\eta\le1/3$, since $P(A_1B_y)\le P(A_1)$ and the other terms sum to at most zero. Three-dimensional systems come arbitrarily close to $1/3$~\cite{vertesi2010}.
+\begin{theorem}\label{thm:eta}
+States of Schmidt number at most two violate $I_{3322}(\eta)\le0$ if and only if $\eta>3/7$.
+\end{theorem}
+\begin{proof}
+\emph{Violation above $3/7$.} Put $J=I_{3322}(\eta)+P(A_1)/\eta$, which does not depend on $\eta$; a violation means $J/P(A_1)>1/\eta$. Take the state $\ket{00}+r^2\ket{11}$ (normalized) and projectors on
+$a_1=(0,1)$, $a_2=(-1,1)$, $a_3=(1,r)$, $b_1=(r^2/3,1)$, $b_2=(-r^2/3,1)$, $b_3=(r,1)$. A direct computation gives
+\[
+ \frac73-\frac J{P(A_1)}=\frac{\frac{25}9r^2+\frac4{27}r^4+\frac7{27}r^6}{(1+r^2)(1+\frac19r^4)}\le\frac{25}9r^2,
+\]
+so $J/P(A_1)>1/\eta$ for small $r$ whenever $1/\eta<7/3$.
+
+\emph{No violation up to $3/7$.} Since $P(A_1)\ge0$, it suffices to treat $\eta=3/7$. For each of the 13 cases the file \texttt{proofs/i3322\_efficiency.json} contains an integer matrix $T$ and a rational positive definite
+$H$ such that $3I_{3322}(3/7)+\sum_{ij}(THT^\top)_{ij}w_i^*w_j$ is identically a constant, zero or negative; a program with exact arithmetic checks both properties.
+\end{proof}
+The certificates are exact because of facial reduction. At the threshold the dual matrix must vanish on the word vectors of all optimal strategies, eight deterministic points and limits of others, so a rounded one is never positive semidefinite. Its numerical
+kernel, of dimension 19 on the 52 rows, has a reduced echelon form whose entries are multiples of $1/6$; $T$ spans the orthogonal complement, and the linear conditions on $H$ are solved exactly by $p$-adic lifting next to the numerical solution
+(\texttt{certify/sos.py}). The whole proof has 35\,kB. Below the threshold the kernel has dimension 16 and entries $0,\pm1,\pm2$. Multiplied by 3, the inequality at $\eta=3/7$ has only the coefficients 3 and 7, and a qutrit strategy with Schmidt
+coefficients $(3,3,1)$ and integer vectors with entries up to 4 violates it by $4061/702525$.
+
+The value has a simple origin, which explains the family but is not part of the proof. Let $t=r^2$ be the amplitude of $\ket{11}$. To leading order $P(A_1)=t^2$ and the three terms $P(A_1B_y)$ give $3t^2$. With $B_1$, $B_2$ on $(xt,1)$, $(yt,1)$, $A_3$ close to $(1,0)$ and
+$A_2$ on $(-\alpha,\beta)$, $p=\alpha^2$, $q=\beta^2=1-p$, the other terms cost $t^2[x^2+(\beta-\alpha x)^2+y^2+(\alpha+\beta y)^2]$; the best $x$, $y$ leave $\bigl(\frac q{1+p}+\frac p{1+q}\bigr)t^2$, and the minimum over $p$ is $\frac23t^2$, at $p=\frac12$.
+Hence $1/\eta=3-\frac23=\frac73$. Qutrits avoid this cost (Figure~\ref{fig:qubits}).
+\begin{figure}[t]\centering
+\includegraphics[width=\textwidth]{qubits}
+\caption{Left: best violation of $I_{3322}(\eta)$ found by a floating-point search over explicit strategies; the limit $3/7$ for qubits is proven. Right: certified gaps of the inequalities in the first three rows of Table~\ref{tab:qubits} whose quantum value qubits do not reach.}\label{fig:qubits}
+\end{figure}
+
+%======================================================================
 \section{Limitations and threats to validity}\label{sec:limitations}
 %======================================================================
 \begin{itemize}
@@ -1320,6 +1448,7 @@ instance could move up in place, makes that stage $1.6\times$ slower than in its
 \item \textbf{Census scale.} The census covers 3322 fully and 2222/2233 only
   through the screening stage; above level~2 only the instances that need it were solved. The closed form and the chain strategies are written for 3322.
 \item \textbf{LP solver timings} (Table~\ref{tab:lp}) are not yet in the run log.
+\item \textbf{The census of \S\ref{sec:qubits}} rests on integer certificates for the 399 selected instances and on the floating-point certificates of the atlas for all others. It speaks about two families of random objectives and one tolerance.
 \item \textbf{Novelty.} The literature search was targeted, not systematic. Batched solution of PSD problems with one sparsity pattern exists~\cite{moreau}.
 \end{itemize}
 
@@ -1397,6 +1526,17 @@ python -m batchnpa.bench.open_cases results/pasc27/atlas/*_n1000000_nowalls.npz 
        --proof proofs/atlas_tail.npz
 python proofs/verify_tail.py
 python proofs/verify_core.py
+python -m batchnpa.bench.train_dual
+python -m batchnpa.bench.atlas --n 1000000 --chunk 16384 --no-walls \
+    --against round2 --repeats 3
+python -m batchnpa.bench.dimension \
+    results/pasc27/round3/atlas/*_n1000000_nowalls.npz \
+    --proof proofs/qubit_census.json.gz
+python -m batchnpa.bench.threshold
+python proofs/verify_dimension.py proofs/qubit_examples.json.gz \
+    proofs/qubit_census.json.gz
+python proofs/verify_threshold.py
+python proofs/verify_cones.py
 python -m batchnpa.bench.figures
 modal run bench_remote/modal_app.py::main --gpu T4 --preset quick
 modal run bench_remote/modal_app.py::main --gpu L4 --preset quick

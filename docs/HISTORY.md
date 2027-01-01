@@ -866,6 +866,40 @@ Started from an external review of `03ade91`; every claim was reproduced before 
 | Certificate without an eigenvalue, in NumPy | no gain at n = 16, slower at 28; the native certificate replaced it |
 | Chain strategies with a diagonal state only | close 15 of 184 hard rows where the moving basis closes 69 |
 
+### 2027-01-01 · Round 3: when qubits are not enough, an exact efficiency limit, predicted duals
+
+Started from an external work order; its claims were reproduced with an independent checker before use. The 3/7 theorem, the exact sums of squares on a face and the symmetry step of the predictor are not in it.
+
+- **Theorem** (`proofs/verify_threshold.py`): I3322 with one detector of efficiency eta is violated by two-qubit states if and only if eta > 3/7.
+- **Census**: 358 of 3,000,000 need more than qubits at a tolerance of 1e-4 of the range, 94 of them with a qubit value that is exactly classical, 0 open. Two more samples of a million at 0.25 marginals: 302 and
+  293. The first had 2 open cases in its first run and was then used to extend the strategy search, so it is no blind test; the second was run once with the frozen method and has 1 open.
+- **Atlas**: 18.5, 4.0 and 1.2 s instead of 26.7, 6.2 and 1.7 s, paired, median ratios 1.44, 1.55 and 1.38. `--schedule round2` is the old order, `--against round2` runs both.
+- **Cones**: strict inclusions between levels, in integers.
+
+**Problems met, and what they changed**
+
+| Problem | Effect |
+|---|---|
+| The qubit search stopped at a target slightly below the decision threshold | some YES cases looked open; the target is now above it |
+| The integer certificate at 3/7 is singular on every optimal strategy | plain rounding can never work; facial reduction with a rational kernel does |
+| Output names were built with `with_suffix`, which cuts "mixed0.25" at the dot | three runs overwrote one file; fixed and rerun, with a test |
+
+**Tried and dropped**
+
+| Idea | Result |
+|---|---|
+| Alternating projections to repair predictions that are not positive definite | +4 to 8 % hits after 12 steps with an eigendecomposition each; a second model is cheaper |
+| 24 clusters instead of 8 | 2 to 4 points more hits for 3 times the file |
+| Random see-saw in dimension 3 to settle the last open case | slow and no better than the chain |
+| Looser solver tolerance for the remaining 1+AB programs | at most 7 % |
+
+### 2027-01-01 · Review of the combined branch by Forat
+
+- **Walls at level 1.** `Library.empty` added the no-signalling rows by default. They need the rows A_x B_y, so with `census --levels 1 --walls` or `replay --level 1` the screen could return bounds below
+  the level-1 value: 147 of 401 test objectives, 33 of them settled wrongly. They were still bounds on the quantum value, which obeys no-signalling. The library now takes the level; without one it uses only
+  the Tsirelson rows. No stored result used that configuration: the atlas starts at 1+AB and the logged census with walls goes to level 2.
+- **NumPy 1.** `popcount` used `np.bitwise_count` (NumPy 2); it now counts with `np.unpackbits`.
+
 ---
 
 ## Open issues

@@ -1,0 +1,47 @@
+{
+ "delta": 0.0001,
+ "runs": [
+  {
+   "file": "mixed0.25_n1000000_seed20000000_nowalls.npz",
+   "family": "mixed0.25",
+   "seed": 20000000,
+   "instances": 1000000,
+   "answered_by_the_atlas": 999656,
+   "left": 344
+  }
+ ],
+ "families": {
+  "mixed0.25": {
+   "yes": 302,
+   "no": 42,
+   "open": 0,
+   "dimension_3_suffices": 178,
+   "qubits_exactly_classical": 69,
+   "qubits_beat_classical": 233,
+   "neither": 0,
+   "largest_gap": 0.008139480754705738
+  }
+ },
+ "ties_not_proven": [],
+ "yes_smallest_gap_over_R": 0.00010002794330104621,
+ "no_largest_gap_over_R": 9.94274466924614e-05,
+ "widest_qubit_interval_over_R": 8.909586244403321e-07,
+ "largest_bound_is_a_constant_branch": 75,
+ "seconds": {
+  "select_and_audit": 10.811864542003605,
+  "random_starts": 9.119467208016431,
+  "qubit_constant": 0.23852850000548642,
+  "qubit_rank_one": 11.710890542002744,
+  "global_52": 0.7292603329988196,
+  "chains": 22.867911542009097,
+  "global_88": 0.7296298750006827,
+  "global_124": 3.7549155829910887,
+  "global_160": 1.782678167000995,
+  "global_196": 3.7435054999950808,
+  "global_244": 5.351732541996171,
+  "exact_decisions": 15.343647457993939,
+  "ties": 6.0349812080094125,
+  "independent_check": 4.126595624999027
+ },
+ "proof_bytes": 10331555
+}

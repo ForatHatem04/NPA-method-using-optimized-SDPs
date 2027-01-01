@@ -33,6 +33,19 @@ def strategy(P: np.ndarray, A: np.ndarray, B: np.ndarray):
             np.rint(M * (2 ** STATE_BITS - MARGIN)).astype(np.int64))
 
 
+def complex_strategy(Psi: np.ndarray, A: np.ndarray, B: np.ndarray, bits: int = STATE_BITS) -> list:
+    """[state, M_0 .. M_5], each as [real, imaginary] nested lists of integers over 2^bits, from any state
+    matrix and observables. The observables are scaled down first, by enough that the rounded ones are
+    contractions again: rounding moves M^2 by at most about d^1.5 2^bits in a row sum."""
+    d = len(Psi)
+    one = 2 ** bits
+    room = one - 8 * int(np.ceil(d ** 1.5)) - 2 - int(one * 1e-13 * d)
+    M = np.concatenate([A, B])
+    M = 0.5 * (M + np.conj(np.swapaxes(M, 1, 2)))
+    parts = lambda Z, s: [np.rint(np.real(Z) * s).astype(np.int64).tolist(), np.rint(np.imag(Z) * s).astype(np.int64).tolist()]
+    return [parts(Psi / np.linalg.norm(Psi), one)] + [parts(m, room) for m in M]
+
+
 def factor(ms: MomentStructure, C: np.ndarray, Y: np.ndarray, mask=None, bits: int = FACTOR_BITS) -> np.ndarray:
     """(n, n) int64 F with F F^T / 4^bits close to minus the aligned dual of one instance; rows outside
     the mask are zero, so the bound then holds for that row set."""

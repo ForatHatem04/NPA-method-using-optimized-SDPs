@@ -117,6 +117,34 @@ def round2(plt):
     _save(fig, "round2")
 
 
+def qubits(plt):
+    """I3322 against the efficiency of one detector (bench.threshold --curve) and the census of bench.dimension."""
+    r = json.loads((ROOT / "round3/threshold/curve.json").read_text())["rows"]
+    eta = np.array([x["eta"] for x in r])
+    fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9), gridspec_kw={"wspace": 0.3})
+    for key, label, c in (("dimension_3", "qutrits", ORANGE), ("dimension_2", "qubits", BLUE)):
+        v = np.array([x[key] for x in r])
+        k = v > 1e-9
+        a.semilogy(eta[k], v[k], "-", color=c, label=label)
+    a.axvline(3 / 7, color=INK2, lw=1.5, ls=(0, (6, 4)))
+    a.annotate("3/7: proven\nlimit for qubits", (3 / 7, 1e-6), xytext=(-6, 0), textcoords="offset points", ha="right", color=INK2, fontsize=9)
+    a.set(xlabel="efficiency of Bob's detector", ylabel="best violation of I3322 found", ylim=(1e-9, 0.3), xlim=(1 / 3, 0.65),
+          title="Qubits need more than 3/7")
+    a.legend(loc="lower right", fontsize=9)
+    d = list(csv.DictReader(open(ROOT / "round3/dimension/main.csv")))
+    lo = np.array([(float(x["quantum_lower"]) - float(x["qubit_upper"])) / float(x["range"]) for x in d])
+    yes, tie = np.array([x["claim"] == "YES" for x in d]), np.array([x["qubits_exactly_classical"] == "1" for x in d])
+    edge = np.logspace(-4, -2, 17)
+    b.hist([100 * lo[yes & tie], 100 * lo[yes & ~tie]], bins=100 * edge, stacked=True, color=[ORANGE, BLUE], ec="white", lw=1,
+           label=["qubits reach exactly the classical value", "qubits beat it, but not enough"])
+    b.set_xscale("log")
+    b.set_xticks([0.01, 0.1, 1], ["0.01", "0.1", "1"])
+    b.set(xlabel="certified gap to the best two-qubit value, % of the range", ylabel="inequalities", title=f"{int(yes.sum())} of 3,000,000 need more than qubits")
+    b.legend(loc="upper right", fontsize=9)
+    b.set_ylim(0, 1.35 * b.get_ylim()[1])
+    _save(fig, "qubits")
+
+
 def validation(plt):
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6), sharey=True, gridspec_kw={"wspace": 0.08})
     for ax, key, title in ((axes[0], "native", "Interior point"), (axes[1], "admm", "ADMM")):
@@ -163,7 +191,7 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     _style(plt)
-    for f in (lattice, regime, round2, validation, atlas):
+    for f in (lattice, regime, round2, qubits, validation, atlas):
         try:
             f(plt)
             print("ok", f.__name__)

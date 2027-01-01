@@ -28,6 +28,7 @@ include = ["batchnpa*"]
 
 [tool.setuptools.package-data]
 "batchnpa.native" = ["*.c", "*.h"]
+"batchnpa.screen" = ["*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

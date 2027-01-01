@@ -4,7 +4,29 @@ Branch `shacker-combined`: Forat's `FT-maths-edge-FHM` plus all five `AS2812` br
 (`maths-edge-audit`, `feature-audit`, `shacker-recheck`, `shacker-hierarchy`, `shacker-fix`), and the
 work below. Data: `results/pasc27/`. All runs: one Apple M4 laptop, 31 December 2026.
 
-**Round 2** (branch `shacker-round2`, data in `results/pasc27/round2/`) is the current state; the first tables below it are kept
+**Round 3** (branch `shacker-round3`, data in `results/pasc27/round3/`) adds the question of dimension and a faster atlas.
+
+1. **A theorem.** With one perfect detector and one of efficiency eta, two-qubit states violate I3322 if and only if eta > 3/7. Above: an explicit family of strategies. Below: 13 exact sums of squares
+   (`bench/threshold.py`, `proofs/verify_threshold.py`). Earlier work that we found has numerical evidence near 0.43 and no exact value.
+2. **A census of qubit insufficiency.** "More than qubits" means a gap above 1e-4 of the range; every line has integer certificates (`bench/dimension.py`). For the others in each million the atlas itself is the proof:
+   the interval is narrow and its lower end is a strategy of dimension at most two.
+
+| sample (1,000,000 each) | more than qubits | qubits suffice, after a search | open | qubits exactly classical | dimension 3 suffices |
+|---|---|---|---|---|---|
+| correlators + 0.25 marginals | 323 | 32 | 0 | 77 | 206 |
+| correlators + marginals | 29 | 6 | 0 | 14 | 25 |
+| full table | 6 | 3 | 0 | 3 | 4 |
+| 0.25, seeds from 20,000,000 | 302 | 42 | 0 | 69 | 178 |
+| 0.25, seeds from 30,000,000, method frozen before | 293 | 23 | 1 | 67 | 170 |
+
+3. **Small inequalities that qubits cannot violate at all**, exactly, in an open set around them: coefficients up to 5 (`proofs/qubit_examples.json.gz`), and I3322 at eta = 3/7 with coefficients 3 and 7.
+4. **Predicted duals** (`screen/dual_predict.py`): 18.5, 4.0 and 1.2 s per million instead of 26.7, 6.2 and 1.7 s in three paired rounds, 1.44, 1.55 and 1.38 times faster; 474,112, 141,570 and 32,849 instances need no program any more.
+   No decision, strategy dimension or advantage label changes. On a fresh million (seeds from 40,000,000): 1.41 times, 0 open.
+5. **Level 1+AB is not the whole story**: strict inclusions between the cones of levels 1, 1+AB, 2 and 3, each on an open set (`proofs/verify_cones.py`).
+
+A "larger strategy won the search" in the atlas is not a statement about dimension: in 41 of 399 such cases qubits do suffice.
+
+**Round 2** (branch `shacker-round2`, data in `results/pasc27/round2/`); the first tables below it are kept
 because the later text refers to them.
 
 | | first version | round 2 |
@@ -136,6 +158,12 @@ python -m batchnpa.bench.duel --baseline <older checkout>          # paired with
 python -m batchnpa.bench.open_cases results/pasc27/atlas/*_n1000000_nowalls.npz --proof proofs/atlas_tail.npz
 python -m batchnpa.lattice.deletion --proof proofs/i3322_core.json
 python proofs/verify_core.py && python proofs/verify_tail.py
+python -m batchnpa.bench.train_dual                                # 20 s; the weights are in the repository
+python -m batchnpa.bench.atlas --family mixed --lam 0.25 --n 1000000 --chunk 16384 --no-walls --against round2 --repeats 3 --out results/pasc27/round3/speed
+python -m batchnpa.bench.atlas --family mixed --lam 0.25 --n 1000000 --chunk 16384 --no-walls --schedule round2 --out results/pasc27/round3/atlas   # input of the census
+python -m batchnpa.bench.dimension results/pasc27/round3/atlas/{mixed0.25,mixed1.0,full}_n1000000_nowalls.npz --out results/pasc27/round3/dimension/main --proof proofs/qubit_census.json.gz
+python -m batchnpa.bench.threshold && python proofs/verify_threshold.py
+python proofs/verify_dimension.py proofs/qubit_examples.json.gz proofs/qubit_census.json.gz && python proofs/verify_cones.py
 python -m batchnpa.bench.precision
 python -m batchnpa.bench.mosek_check --cases 1:400,1+AB:400,2:200,1+AB+AAB+ABB:20      # values; --server works without a licence
 python -m batchnpa.bench.figures
