@@ -16,14 +16,14 @@ measurement, or six of rank one) gets an exact sum of squares: 3 I3322(3/7) + su
 Z = T H T^T, T integer, H rational and positive definite. T comes from the kernel of the numerical dual matrix, whose
 echelon form consists of multiples of 1/6 (certify.sos).
 
-Above 3/7. Write J = I3322 + P(A1). A violation at eta means J / P(A1) > 1/eta. The state |00> + r^2 |11> with the rays
+Above 3/7. Write J = I3322(eta) + P(A1)/eta, which does not depend on eta. A violation at eta means J / P(A1) > 1/eta. The state |00> + r^2 |11> with the rays
 a1 = (0, 1), a2 = (-1, 1), a3 = (1, r), b1 = (r^2/3, 1), b2 = (-r^2/3, 1), b3 = (r, 1) gives
 
     7/3 - J / P(A1) = (25/9 r^2 + 4/27 r^4 + 7/27 r^6) / ((1 + r^2)(1 + r^4/9))  <=  25/9 r^2 ,
 
 so every eta > 3/7 is violated for small r. The leading order is a small optimization: with B1, B2 outcomes of amplitude x t, y t
-next to t = r^2, three terms P(A1 B_y) give 3 t^2 and the cheapest way to pay for A2 costs min q/(1+p) + p/(1+q) = 2/3
-at p = q = 1/2, hence 1/eta* = 3 - 2/3.
+next to t = r^2, A3 near (1, 0) and A2 on (-sqrt(p), sqrt(q)), p + q = 1, three terms P(A1 B_y) give 3 t^2 and the terms with A2 and A3
+cost at least t^2 min_p (q/(1+p) + p/(1+q)) = 2/3 t^2, at p = q = 1/2; hence 1/eta* = 3 - 2/3.
 
 The checker is proofs/verify_threshold.py.
 """
@@ -145,11 +145,62 @@ QUTRITS = {"3/7": ([3, 3, 1], [[0, 0, 4], [4, -2, 3], [0, 4, 3], [-1, -1, 4], [-
            "2/5": ([5, 5, 1], [[0, 0, 5], [-5, 3, -4], [0, 5, 4], [1, 1, -5], [-1, 1, -5], [0, 1, 5]], [-1] * 6)}
 
 
+def attained(eta, dim, start=None, random_starts=20, iterations=3000, seed=0):
+    """(value, (A, B)) of the best strategy found for I3322(eta) in local dimension dim: each step replaces the state, then
+    Alice's, then Bob's projectors by the best ones for the rest. Values of explicit strategies, in floating point."""
+    c = np.array([float(x) for x in efficiency_inequality(eta)])
+    a0, b0, h = c[1:4], c[4:7], c[7:].reshape(3, 3)
+    eye, rng = np.eye(dim), np.random.default_rng(seed)
+    ray = lambda v: np.outer(v, v) / (v @ v)
+
+    def positive(M):
+        w, v = np.linalg.eigh((M + M.transpose(0, 2, 1)) / 2)
+        return np.einsum("kab,kb,kcb->kac", v, w > 0, v)
+    starts = [start] if start else []
+    r = max(0.15 * (7 / 3 - 1 / float(eta)), 1e-4) ** 0.5
+    plane = lambda *v: np.stack([ray(np.pad(np.array(x, float), (0, dim - 2))) for x in v])
+    starts.append((plane((0, 1), (-1, 1), (1, r)), plane((r * r / 3, 1), (-r * r / 3, 1), (r, 1))))
+    for _ in range(random_starts):
+        starts.append(tuple(np.stack([ray(rng.normal(size=dim)) for _ in range(3)]) for _ in "AB"))
+    best = (-np.inf, None)
+    for A, B in starts:
+        last = -np.inf
+        for _ in range(iterations):
+            M = np.kron(np.einsum("i,iab->ab", a0, A), eye) + np.kron(eye, np.einsum("j,jab->ab", b0, B))
+            M = M + np.einsum("ij,iab,jcd->acbd", h, A, B).reshape(dim * dim, -1)
+            w, v = np.linalg.eigh(M)
+            if w[-1] - last < 1e-15:
+                break
+            last, psi = w[-1], v[:, -1].reshape(dim, dim)
+            A = positive(a0[:, None, None] * (psi @ psi.T) + np.einsum("ij,jab->iab", h, psi @ B @ psi.T))
+            B = positive(b0[:, None, None] * (psi.T @ psi) + np.einsum("ij,iab->jab", h, psi.T @ A @ psi))
+        if last > best[0]:
+            best = (float(last), (A, B))
+    return best
+
+
+def curve(etas):
+    """Best values found for qubits and qutrits, each eta also started from the optimum at the previous one."""
+    out, warm = [], {2: None, 3: None}
+    for eta in sorted(set(etas), reverse=True):
+        row = {"eta": float(eta)}
+        for dim in warm:
+            row[f"dimension_{dim}"], warm[dim] = attained(eta, dim, warm[dim])
+        out.append(row)
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--eta", default="3/7")
     p.add_argument("--proof", type=Path, default=Path("proofs/i3322_efficiency.json"))
+    p.add_argument("--curve", type=Path, help="only write the best values found in dimension 2 and 3 for a range of eta")
     args = p.parse_args(argv)
+    if args.curve:
+        rows = curve([Fraction(k, 200) for k in range(67, 131)] + [Fraction(43, 100), Fraction(3, 7)])
+        args.curve.parent.mkdir(parents=True, exist_ok=True)
+        args.curve.write_text(json.dumps({"what": "values of explicit strategies (floating point), lower bounds only", "rows": rows}, indent=1) + "\n")
+        return rows
     c = efficiency_inequality(args.eta)
     h = lcm(*(x.denominator for x in c))
     doc = {"eta": args.eta, "inequality": [int(x * h) for x in c] + [1], "multiplied_by": h}

@@ -256,3 +256,104 @@ def test_efficiency_proof_is_reproducible_and_sharp(tmp_path):
     for k in (3, 10, 50):
         J, p = T.family(Fr(1, k))
         assert 0 <= Fr(7, 3) - J / p <= Fr(25, 9 * k * k)
+
+
+# ---------------------------------------------------------------- cones and predicted certificates
+def test_cone_separations():
+    T = load("verify_cones")
+    T.main(ROOT / "proofs" / "cones.json")
+    r = json.loads((ROOT / "proofs" / "cones.json").read_text())
+    r[1]["Z"][2][2] += 1
+    f = Path(__import__("tempfile").mkdtemp()) / "c.json"
+    f.write_text(json.dumps(r))
+    with pytest.raises(T.Invalid):
+        T.main(f)
+
+
+def family(lam, n, seed):
+    from batchnpa.builder import correlator_marginal_batch
+    return random_batch(sc, n, seed) if lam is None else correlator_marginal_batch(sc, n, lam, seed)
+
+
+@pytest.mark.parametrize("lam, share", [(0.25, 0.55), (1.0, 0.55), (None, 0.4)])
+def test_predicted_certificates_are_valid_and_frequent(lam, share):
+    from batchnpa.builder import build_moment_structure, objective_matrices
+    from batchnpa.certify import certify_batch
+    from batchnpa.certify.decide import local_range
+    from batchnpa.screen import dual_predict as dp, flow
+    cg = family(lam, 6000 if lam == 0.25 else 20000, 31_000_000)
+    R = local_range(cg, deterministic_points(sc))
+    i = np.flatnonzero(~R.settled(R.lo, flow.upper(cg)))
+    cg, R = cg[i][:3000], R[i][:3000]
+    Y, ok = dp.propose(cg)
+    u = dp.upper(cg)
+    assert np.array_equal(np.isfinite(u), ok) and (u >= R.lo).all()
+    hit = R.settled(R.lo, u)
+    assert hit.mean() > share and (hit | ~ok).mean() > 0.999
+    ms = build_moment_structure(sc, "1+AB")                                # the general NumPy certificate agrees
+    C, off = objective_matrices(ms, cg[ok])
+    assert R[ok].settled(R.lo[ok], certify_batch(ms, C, off, Y[ok])["bound"]).mean() > 0.999
+    Yn, on = dp.propose_numpy(cg)
+    assert (on == ok).mean() > 0.999
+    same = np.abs(Yn - Y).max((1, 2)) < 1e-2 * np.abs(Y).max((1, 2)) + 1e-9
+    assert same[ok & on].mean() > 0.95                                     # a borderline case may take another model
+
+
+@needs_native
+def test_predictions_cannot_create_an_advantage_or_hide_one():
+    """Objectives with a quantum advantage must never be settled at the local value."""
+    from batchnpa.builder import i3322
+    from batchnpa.certify.decide import local_range
+    from batchnpa.screen import dual_predict as dp
+    from batchnpa.screen.geometry import cg_to_corr
+    from batchnpa.screen.seesaw import proven_lower, seesaw_native
+    cg = np.concatenate([i3322()[None], family(0.25, 3000, 32_000_000)])
+    low = proven_lower(sc, cg, *seesaw_native(sc, cg_to_corr(sc, cg)[1], 2, 6, 60)[:3])[0]
+    R = local_range(cg, deterministic_points(sc))
+    u = dp.upper(cg)
+    assert (u >= low).all() and not R.settled(R.lo, u)[low > R.hi + 2 * R.eps_hi].any()
+
+
+def test_predictor_symmetry_scale_and_bad_input(monkeypatch):
+    from batchnpa.screen import dual_predict as dp
+    from batchnpa.screen.geometry import cg_to_corr, relabelling_group
+    from batchnpa.screen.library import corr_to_cg
+    cg = family(0.25, 400, 33_000_000)
+    ok = dp.propose(cg)[1]
+    assert np.array_equal(dp.propose(cg * 1e-7)[1], ok) and np.array_equal(dp.propose(cg * 1e9)[1], ok)
+    x = dp.coordinates(cg)[0]
+    assert np.allclose(x[:, :6].sum(1), 1) and (np.diff(x[:, :3]) <= 0).all() and (np.diff(x[:, 3:6]) <= 0).all()
+    d0, d, _ = cg_to_corr(sc, cg)
+    for g in relabelling_group(sc)[[17, 1234, 4000]]:                      # relabelled objectives have the same coordinates
+        y = dp.coordinates(corr_to_cg(sc, d0, d @ g.T))[0]
+        assert np.abs(np.sort(y, 1) - np.sort(x, 1)).max() < 1e-9
+        assert (dp.propose(corr_to_cg(sc, d0, d @ g.T))[1] == ok).mean() > 0.98
+    bad = np.zeros((4, 16))
+    bad[1, 3], bad[2, 8], bad[3, 0] = np.nan, np.inf, 5.0
+    assert np.isinf(dp.upper(bad)).all()
+    m = dp.model()
+    for W in (np.zeros_like(m["W"]), -m["W"], np.random.default_rng(0).normal(size=m["W"].shape).astype(np.float32)):
+        monkeypatch.setattr(dp, "model", lambda W=W: {"W": W, "centers": m["centers"]})    # useless weights prove nothing wrong
+        u = dp.upper(cg)
+        assert (u >= (cg @ deterministic_points(sc).T).max(1) - 1e-9).all()
+    monkeypatch.setattr(dp, "model", lambda: None)
+    assert np.isinf(dp.upper(cg)).all()
+
+
+@needs_native
+def test_atlas_schedules_agree(tmp_path):
+    from batchnpa.bench import atlas
+    a = atlas.main(["--n", "3000", "--chunk", "1000", "--no-walls", "--against", "round2", "--seed", "34000000", "--out", str(tmp_path)])
+    p = a["paired"]
+    assert p["open"] == p["disjoint_intervals"] == p["different_advantage_labels"] == p["different_strategy_dimensions"] == 0
+    assert a["instances_per_stage"]["predicted"] > 2 * a["instances_per_stage"]["sdp_1AB"] and a["contradictions"] == 0
+
+
+@needs_native
+def test_census_selection_and_names(tmp_path):
+    from batchnpa.bench import atlas
+    atlas.main(["--n", "400", "--seed", "39600", "--no-walls", "--out", str(tmp_path), "--label", "mixed0.25_n400_x"])
+    r = dimension.main([str(tmp_path / "mixed0.25_n400_x.npz"), "--out", str(tmp_path / "mixed0.25_n400_x"), "--workers", "2"])
+    assert r["runs"][0]["answered_by_the_atlas"] + r["runs"][0]["left"] == 400
+    assert (tmp_path / "mixed0.25_n400_x.csv").exists()                     # a dot in the name is no suffix
+    assert r["families"]["mixed0.25"]["qubits_exactly_classical"] >= 1      # seed 39792
