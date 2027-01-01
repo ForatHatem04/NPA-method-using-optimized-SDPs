@@ -315,7 +315,7 @@ def main(argv=None):
 
     def once(a):
         t0 = time.perf_counter()
-        P = Pipeline(sc, cg, args.seed + np.arange(args.n), bounds, a, None if args.no_walls else Library.empty(sc), pool)
+        P = Pipeline(sc, cg, args.seed + np.arange(args.n), bounds, a, None if args.no_walls else Library.empty(sc, level="1+AB"), pool)
         r = P.run(args.chunk)
         r["with_set_up_s"] = time.perf_counter() - t0
         return P, r

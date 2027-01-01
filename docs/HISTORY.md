@@ -893,6 +893,13 @@ Started from an external work order; its claims were reproduced with an independ
 | Random see-saw in dimension 3 to settle the last open case | slow and no better than the chain |
 | Looser solver tolerance for the remaining 1+AB programs | at most 7 % |
 
+### 2027-01-01 · Review of the combined branch by Forat
+
+- **Walls at level 1.** `Library.empty` added the no-signalling rows by default. They need the rows A_x B_y, so with `census --levels 1 --walls` or `replay --level 1` the screen could return bounds below
+  the level-1 value: 147 of 401 test objectives, 33 of them settled wrongly. They were still bounds on the quantum value, which obeys no-signalling. The library now takes the level; without one it uses only
+  the Tsirelson rows. No stored result used that configuration: the atlas starts at 1+AB and the logged census with walls goes to level 2.
+- **NumPy 1.** `popcount` used `np.bitwise_count` (NumPy 2); it now counts with `np.unpackbits`.
+
 ---
 
 ## Open issues

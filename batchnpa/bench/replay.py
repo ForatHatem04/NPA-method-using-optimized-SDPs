@@ -127,7 +127,7 @@ def main(argv=None):
                        for t in args.tau.split(",")]:
             tau = None if tau == "none" else float(tau)
             t_idx = time.perf_counter()
-            lib = Library.empty(sc, orbits, tau=tau)
+            lib = Library.empty(sc, orbits, tau=tau, level=args.level)
             sel = lib_idx[:N]
             lib.add_cuts(D["cg"][sel], D["bound"][sel])
             lib.add_points(y[sel], e[sel])

@@ -120,3 +120,10 @@ def test_flora_et_al_use_the_same_inequality(setup):
     ms, _, _, _ = setup
     cand = [ms.words[r] for r in np.flatnonzero(~level_mask(ms, "1"))]
     assert {tuple((p, swap[x], a) for p, x, a in w) for w in cand} == set(cand) and len(cand) == 21
+
+
+def test_popcount_needs_no_numpy_2(monkeypatch):
+    monkeypatch.delattr(np, "bitwise_count", raising=False)          # pyproject allows NumPy 1.24
+    b = np.concatenate([np.arange(5000), [2 ** 21 - 1, 2 ** 32 - 1]]).astype(np.uint32)
+    assert popcount(b).tolist() == [int(x).bit_count() for x in b] and popcount(b).dtype == np.int64
+    assert popcount(b[::-3].reshape(-1, 2)).shape == (len(b[::-3]) // 2, 2) and popcount(np.uint32(7)) == 3

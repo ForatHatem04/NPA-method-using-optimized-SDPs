@@ -67,8 +67,9 @@ def canonical(perms: np.ndarray, bits: np.ndarray) -> np.ndarray:
 
 
 def popcount(bits: np.ndarray) -> np.ndarray:
-    b = np.asarray(bits, dtype=np.uint32)
-    return np.bitwise_count(b).astype(np.int64)
+    """Number of set bits. Not np.bitwise_count, which needs NumPy 2."""
+    b = np.ascontiguousarray(bits, dtype=np.uint32)
+    return np.unpackbits(b.view(np.uint8).reshape(-1, 4), axis=1).sum(1, dtype=np.int64).reshape(np.shape(bits))
 
 
 def orbit_table(perms: np.ndarray, N: int) -> dict:

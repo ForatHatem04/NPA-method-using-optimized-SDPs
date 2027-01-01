@@ -173,3 +173,36 @@ def test_interior_point_beyond_qubit_identities():
     ms = build_moment_structure(I3322_SCENARIO, "3")
     G0, mu = g.interior_point(ms)
     assert ms.n == 88 and mu > 1e-6 and g.affine_feasible(ms, G0[None])[0]
+
+
+def test_walls_follow_the_level():
+    """The no-signalling rows need every row A_x B_y; level 1 does not have them."""
+    sc = I3322_SCENARIO
+    for level, rows in ((None, 72), ("1", 72), (1, 72), ("1+AA", 72), ("1+AB", 108), ("2", 108), ("1+AB+AAB+ABB", 108)):
+        assert len(Library.empty(sc, level=level, tau=None).N) == rows
+    with pytest.raises(ValueError, match="level 1"):
+        Library.empty(sc, level="1", static="ns+tsirelson")
+    assert len(Library.empty(sc, level="2", static="tsirelson", tau=None).N) == 72
+
+
+def test_level_1_screen_never_goes_below_the_level_1_value():
+    from batchnpa.builder import correlator_marginal_batch, deterministic_points, objective_matrices
+    from batchnpa.builder.objectives import cg_group_map
+    from batchnpa.certify import certify_batch, certify_lower
+    from batchnpa.solvers.ipm_native import make_ipm
+    sc, ms = I3322_SCENARIO, build_moment_structure(I3322_SCENARIO, "1")
+    s = make_ipm(ms, 1e-9)
+
+    def level_1(cg):
+        C, off = objective_matrices(ms, cg)
+        r = s.solve(C, off)
+        return certify_lower(ms, cg @ cg_group_map(ms), off, r.y, s.G0, s.mu0), certify_batch(ms, C, off, r.Y)["bound"]
+    known, test = correlator_marginal_batch(sc, 512, 0.25, 1000), correlator_marginal_batch(sc, 60, 0.25, 900000)
+    v = test @ deterministic_points(sc).T
+    below = {}
+    for level in ("1", "1+AB"):
+        lib = Library.empty(sc, level=level)
+        lib.add_cuts(known, level_1(known)[1])
+        r = screen(lib, test, v.max(1), v.min(1), 1e-4, [256], rank_on_device=False)
+        below[level] = int((r["upper"] < level_1(test)[0] - 1e-9).sum())
+    assert below["1"] == 0 and below["1+AB"] > 5          # the second number shows that the test can fail

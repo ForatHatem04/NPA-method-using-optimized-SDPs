@@ -181,7 +181,7 @@ def main(argv=None):
             raise SystemExit("--walls needs binary outcomes (3322, chsh)")
         from concurrent.futures import ProcessPoolExecutor
         from ..screen.library import Library, screen
-        lib = Library.empty(Scenario(*SCEN[args.scenario]))
+        lib = Library.empty(sc, level=levels[-1])
         pool = ProcessPoolExecutor(args.wall_workers) if args.wall_workers > 0 else None
         wall_Ks = tuple(int(k) for k in args.wall_K.split(","))
 
