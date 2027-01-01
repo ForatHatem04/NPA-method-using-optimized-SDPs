@@ -58,8 +58,9 @@ def _pattern_words(sc: Scenario, pattern: str) -> List[Word]:
 def generating_words(sc: Scenario, level) -> List[Word]:
     """Reduced, nonzero, distinct operator words indexing the moment matrix.
 
-    Order: identity, then words by increasing length (stable, so lower levels are
-    leading principal submatrices of higher ones)."""
+    Order: identity, then words by increasing length and, within a length, words that
+    mix both parties before one-party words (stable). So 1, 1+AB, 2, 3, ... are nested
+    as leading principal submatrices: level 2 of 3322 is [1 | A B | AB | AA' BB']."""
     from itertools import product as iproduct
     level = normalize_level(level)
     ops = [(op,) for op in sc.ops(ALICE) + sc.ops(BOB)]
@@ -71,7 +72,8 @@ def generating_words(sc: Scenario, level) -> List[Word]:
         else:
             cands += _pattern_words(sc, t)
     out, seen = [], set()
-    for w in sorted(cands, key=len):  # stable: keeps the A, B, AB, ... order within a length
+    one_party = lambda w: len({op[0] for op in w}) < 2 if len(w) > 1 else False
+    for w in sorted(cands, key=lambda w: (len(w), one_party(w))):  # stable
         r = reduce_word(w)
         if r is None or r in seen:
             continue

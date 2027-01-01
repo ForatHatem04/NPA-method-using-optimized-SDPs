@@ -1,0 +1,27 @@
+{
+ "instances": 1200,
+ "settings": {
+  "workers": "10",
+  "solver": "native",
+  "tol": "1e-09",
+  "max_iter": "20000",
+  "n": "1000",
+  "n_random": "200",
+  "dtype": "float64",
+  "average": "inside",
+  "slots": "256"
+ },
+ "valid_fraction": 1.0,
+ "error_median": 4.367007985783822e-08,
+ "error_p99": 2.2515432261549502e-05,
+ "error_max": 0.00014418797272153228,
+ "reference_width_max": 0.00014418797272153228,
+ "converged": 0.8625,
+ "iters_median": 11.0,
+ "iters_max": 23,
+ "masked_batch_s": 0.17738683400239097,
+ "masked_bounds_per_s": 6764.87636046216,
+ "reference_s": 2.361456040998746,
+ "reference_bounds_per_s": 508.16105790920255,
+ "gate_passed": true
+}

@@ -3,8 +3,22 @@
 BatchNPA solves thousands of NPA semidefinite programs at once and returns a
 **certified upper bound** on the quantum value of each Bell inequality. All
 instances in a batch share one moment-matrix structure; only the Bell
-coefficients change. The solver is a batched ADMM that runs the whole batch
-through one compiled kernel (JAX on GPU or CPU).
+coefficients change. Two batched solvers are included: an interior-point method that
+returns a **proven interval** (lower and upper bound) for every instance (native
+multi-threaded kernel, NumPy and JAX versions), and an ADMM that runs the whole batch through one compiled kernel in reduced precision.
+
+![Throughput and tightness](results/pasc27/figures/regime.png)
+
+**Results** (one Apple M4 laptop; details in [docs/PASC27.md](docs/PASC27.md)):
+
+- All 2,097,152 moment subsets between NPA levels 1 and 2 of I3322, certified in 35 s.
+  Level 2 is reached with 16 extra moments, not 8 as reported in arXiv:2607.14755.
+- Quantum values of 3 x 1,000,000 random (3,3,2,2) inequalities, certified to 1e-4 of their range
+  in 77, 32 and 29 s; 88 of the 3,000,000 stay open.
+- 3.8, 3.5, 2.2, 2.1 and 1.2 times more certified bounds per second than MOSEK at n = 7, 16, 28, 52 and 88
+  (MOSEK in the dual form it recommends, one process per core), and 4 to 200 times more than Clarabel.
+  Values agree with MOSEK to about 1e-9 at tolerance 1e-9 (1,020 instances).
+- On a Tesla T4 the interior point is 2 to 5 times faster than the ADMM and 5 to 12 times slower than the laptop (FP64 is slow on a T4).
 
 Headline metric: certified bounds per second (and per joule) at a fixed accuracy.
 
@@ -13,13 +27,13 @@ Headline metric: certified bounds per second (and per joule) at a fixed accuracy
 | Phase | Content | State |
 |---|---|---|
 | 1 | Single-GPU JAX prototype, CHSH level 1 = 2√2 | **implemented** |
-| 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 | **implemented** (tests for known values included) |
-| 3 | FP64 certification; check against MOSEK | **done**: 0 violations on 450 random instances (`python -m batchnpa.bench.compare`) |
-| 4 | C++/OpenMP CPU kernel + reference solvers | CVXPY reference (`solvers/reference.py`) only |
-| 5 | Masking vs compaction, pipelining | masking implemented |
-| 6 | MPI across GPUs/nodes, Slurm | not started |
-| 7 | Symmetry reduction | not started |
-| 8 | Benchmark campaign, release | not started |
+| 2 | General builder: CHSH, CGLMP d=3, I3322, random; levels 1, 1+AB, 2 and higher (`1+AB+AAB+ABB`, 3) | **implemented** (tests for known values included) |
+| 3 | FP64 certification; check against MOSEK | **done**: proven end to end (Rump's Cholesky test); 0 violations on 450 random instances (`python -m batchnpa.bench.compare`) |
+| 4 | Solvers | Batched ADMM and batched interior point (`solvers/`); references: CVXPY pool, Clarabel and MOSEK called directly (`bench/solvers.py`) |
+| 5 | Compaction, pipelining, sharding | **implemented**: slot compaction, tail re-packing, stall eviction with eigh/IPM rescue, certified early stop, `shard_map` over devices |
+| 6 | MPI across GPUs/nodes, Slurm | not started (single-GPU Slurm script in `bench_remote/`) |
+| 7 | Symmetry reduction | relabelling orbits for certificate reuse (`screen/`) and for the subset lattice (`lattice/`); no block-diagonalisation yet |
+| 8 | Benchmark campaign, release | **in progress**: CPU, T4, L4 and A100 runs logged in `docs/runs/runs.jsonl` |
 
 ## Install
 
@@ -50,6 +64,29 @@ C, offset = objective_matrices(ms, random_batch(CHSH_SCENARIO, 4096, seed_base=0
 res = BatchedADMM(ms, ADMMSettings(tol=1e-5)).solve(C, offset)  # FP32 on the device
 cert = certify_batch(ms, C, offset, res.dual_matrix)          # FP64, thread pool
 cert["bound"]                                                 # certified upper bounds
+```
+
+Proven intervals with the interior-point solver, here for three relaxations of different size in
+one batch (row masks):
+
+```python
+import numpy as np
+from batchnpa.builder import (I3322_SCENARIO, build_moment_structure, i3322, level_mask,
+                              mask_from_words, objective_matrices)
+from batchnpa.builder.objectives import cg_group_map
+from batchnpa.certify import certify_batch, certify_lower
+from batchnpa.solvers.ipm_native import make_ipm
+
+ms = build_moment_structure(I3322_SCENARIO, "2")
+cg = np.tile(i3322(), (3, 1))
+C, offset = objective_matrices(ms, cg)
+A = lambda x: (0, x, 0)
+mask = np.stack([level_mask(ms, "1+AB"), level_mask(ms, "2"),
+                 mask_from_words(ms, "1", [(A(0), A(1)), (A(1), A(0))])])
+solver = make_ipm(ms, tol=1e-9)                 # C kernel in threads; NumPy without a compiler
+res = solver.solve(C, offset, mask)
+upper = certify_batch(ms, C, offset, res.Y, mask=mask)["bound"]
+lower = certify_lower(ms, cg @ cg_group_map(ms), offset, res.y, solver.G0, solver.mu0, mask)
 ```
 
 ## How it works
@@ -99,25 +136,72 @@ We take Y = ρU from ADMM and shift it so every r_k is ≈ 0. Then λ_max(Y) ≈
 and the bound is tight. Because the inequality holds for any Y, a poorly
 converged instance still gets a valid, just looser, bound.
 
-*Caveat:* the λ_max error term is a LAPACK backward-error bound
-(10·n·ε·‖Y‖_F), not interval arithmetic. If you need a proof that holds to the
-last bit, replace it with a verified eigenvalue bound (e.g. Rump's Cholesky
-test). The code is written so that only this one term changes.
+Every rounding error is covered: λ_max(Y) < μ is proven with Rump's floating-point Cholesky
+test (`certify/verified.py`), the sums carry Higham's γ_k bounds, and the rounding of `C` is
+included. The assumptions are IEEE 754 arithmetic and a BLAS without Strassen-type products.
+`certify_lower` proves lower bounds on the relaxation in the same way.
+
+**Interior point** (`solvers/ipm_native.py` with the C kernel in `native/`, `solvers/ipm.py` in
+NumPy, `solvers/ipm_jax.py` for GPUs). All instances share one feasible set, so they share its
+analytic center X_c. Because <F_k, X_c⁻¹> = 0 there, X_c and t X_c⁻¹ − C are strictly feasible for the
+primal and the dual of *every* objective C. Every iterate therefore carries a lower and an upper
+bound, and an instance can stop as soon as a target is proven. 9 to 12 iterations are typical. The C
+kernel is compiled on first use with the system compiler and starts in FP32.
+
+**Row masks** (`builder/masks.py`). `solve(..., mask=m)` restricts instance i to the rows with
+`m[i, j] = True`, in both solvers and in the certificate, so one batch can hold relaxations of
+different size.
+
+## Exact rational certificates (CGLMP₃ and I3322)
+
+`batchnpa/hierarchy.py` builds the projector-word moment matrices of CGLMP₃
+and I3322 at levels 1, 1+AB and 2, solves one relaxation with SCS, and turns
+the dual into an exact rational bound: an integer PSD factor and a vector of
+nonnegative integer probability multipliers, evaluated in integer arithmetic.
+No step of the bound is a floating-point error estimate, so it holds to the
+last bit.
+
+```sh
+python -m batchnpa.hierarchy --out benchmarks/projector-hierarchy.json
+```
+
+| Family | Level | Matrix | Groups | Certified bound |
+|---|---|---|---|---|
+| CGLMP₃ | 1 | 9 | 34 | 3.154700550 |
+| CGLMP₃ | 1+AB | 25 | 98 | 2.914854413 |
+| CGLMP₃ | 2 | 41 | 250 | 2.914855114 |
+| I3322 | 1 | 7 | 22 | 0.366025425 |
+| I3322 | 1+AB | 16 | 58 | 0.251470977 |
+| I3322 | 2 | 28 | 154 | 0.250940532 |
+
+The level-1 bounds are the closed forms 2 + 2/√3 and (√3 − 1)/2, and level
+1+AB already reaches 1 + √(11/3) for CGLMP₃. Each bound lies 1e-8 to 8e-7
+above the SCS estimate it was built from, and a 1e-12 SCS solve of the same
+relaxation stays at or below every bound (slack 2e-8 to 9e-7). The tests replay
+the recorded certificates, check the closed forms and the local bounds, and
+require malformed certificates to be rejected.
+[Records](benchmarks/projector-hierarchy.json). The SCS re-solve at tolerance 1e-12 is reproduced by `python -m batchnpa.check_hierarchy benchmarks/projector-hierarchy.json`.
 
 ## Layout
 
 ```
 batchnpa/
-  builder/   reduce.py, operators.py, moment.py, objectives.py
-  solvers/   common.py, admm_jax.py, admm_numpy.py, reference.py, cpu/ (C++ kernel, Phase 4)
-  certify/   bounds.py
-  parallel/  (MPI driver, pipeline — Phases 5–6)
-  bench/     run.py, sweep.py, census.py, roofline.py, parse_console.py
+  builder/   reduce.py, operators.py, moment.py, objectives.py, masks.py
+  solvers/   ipm_native.py, ipm.py, ipm_jax.py (interior point), admm_jax.py, admm_numpy.py,
+             polyproj.py, common.py, reference.py
+  native/    C kernels (interior point, see-saw), compiled on first use
+  certify/   bounds.py (upper), inner.py (lower), verified.py (Rump's Cholesky test)
+  screen/    certificate reuse: walls, orbits, transfer LP, see-saw strategies
+  lattice/   moment selection: symmetry, certified values of all subsets, exact checks
+  hierarchy.py, check_hierarchy.py   exact rational certificates
+  parallel/  devices.py (CPU/GPU device sharding)
+  bench/     atlas, solvers, precision, validate_masks, mosek_check, escalate, open_cases, figures;
+             run, sweep, census, compare, replay, cpu_baseline, safety, energy, roofline, runlog
   pilot/     CHSH level-1 pilot with exact certificates (see below)
-  slurm/     (Phase 6)
 bench_remote/  Modal app, Colab/Kaggle notebook, Slurm script
 notebooks/   chsh_gpu.ipynb (pilot on a free GPU)
-benchmarks/  pilot results (CPU)
+results/pasc27/  data and figures of docs/PASC27.md
+benchmarks/  pilot results (CPU) and benchmarks/runs/ (CPU, T4, L4, A100 run logs)
 tests/
 ```
 

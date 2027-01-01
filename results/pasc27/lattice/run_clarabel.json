@@ -1,0 +1,17 @@
+{
+ "orbits": 271632,
+ "subsets": 2097152,
+ "stabilizer_order": 8,
+ "workers": 8,
+ "tol": 1e-09,
+ "wall_s_this_run": 485.06419695699515,
+ "worker_s_total": 3835.942743334017,
+ "sdp_per_worker_s": 83.71866356922746,
+ "re_solved": 49508,
+ "crossed_intervals": 0,
+ "width": {
+  "median": 6.425145965271994e-08,
+  "p99": 2.095549671546349e-06,
+  "max": 1.3873343729653431e-05
+ }
+}

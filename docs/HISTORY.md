@@ -40,6 +40,7 @@ from before the run log existed are marked *(not in log)*.
 |---|---|---|---|---|
 | laptop | Intel i7-10750H @ 2.60 GHz | 6 cores / 12 threads | none used (JAX CPU backend) | 15 GB RAM; development only |
 | colab/kaggle | varies | varies | T4 16 GB (Colab, Kaggle), P100 16 GB (Kaggle) | free tier; session limits |
+| m4 | Apple M4 | 4 performance + 6 efficiency cores | none used | 16 GB RAM, macOS; NumPy with Accelerate |
 | cluster | TBD | TBD | V100, A100 | access to be confirmed |
 | modal | varies | varies | T4, L4, A10G, A100, H100 | pay per second; cost metric |
 
@@ -154,7 +155,10 @@ iterations shown as median / p90 / max) *(not in log)*
 - Regression test added for the seed-44 instance.
 
 **MOSEK comparison after the fix** (same setup as above; run `7fe7818ce74d` at
-commit `73e4187` reproduces it)
+commit `73e4187` reproduces the convergence and excess columns; its logged ADMM
+times are 3.9 / 31.6 / 4.1 / 20.1 s, and the figures in the ADMM column below
+(3.7 / 42 / 3.9 / 22 s) come from an earlier unlogged run, so laptop timing noise
+is up to ~25 %. The paper table uses the logged run.)
 
 | Case | Converged | Worst bound − MOSEK | ADMM | MOSEK |
 |---|---|---|---|---|
@@ -741,6 +745,99 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
 
 ---
 
+### 2026-12-07 · Paper pass: safety table, fused kernel, cross-device, same-hardware baseline
+
+Edits to `docs/paper/batchnpa_results.tex` only (no code change):
+- New §5.3 *Safety of raw solver outputs* (Table 4, label `safety-laptop`):
+  fraction of 256 instances per case whose raw value is below the MOSEK truth
+  (tol 1e-9): SCS 16.8 / 21.9 / 18.0 / 23.0 %, SCS@1e-6 5.1 / 8.6 / 6.3 / 9.0 %,
+  BatchNPA FP32 38.3 / 48.0 / 44.5 / 43.4 %, MOSEK 0, CLARABEL 0 / 0 / 0 / 0.4 %.
+  No certified bound is below the truth in any case; worst certified shortfall
+  6.0e-9 (CHSH); raw BatchNPA shortfalls up to 5.1e-4.
+- New §5.8 *Same-hardware baseline against MOSEK* (Table 13) from
+  `cpu-baseline-modal-cpu8/16` and `cpu-pinned-modal-cpu8/16`, plus the laptop
+  eviction/rescue numbers above.
+- New §5.9 *Cross-device: T4, L4 and A100* (Table 14, B = 4096, compaction):
+  FP32 eigh 12874/15354 (CHSH), 457/2118 (I3322 1+AB), 157/895 (CGLMP₃ 1+AB),
+  54/303 (I3322 L2) for T4/L4; FP64 eigh on A100 15301/1460/703/293, i.e. 2.7–15×
+  the L4 FP64 and equal to the L4's FP32 at n = 28.
+- `\paragraph{Fused kernel}` + Table 11 (label `fusedcheck-l4-stress`): fused
+  0.46–1.46 ms/iter against 0.79–3.02 (`eigh`) and 0.57–3.30 (poly), 1.3–1.7× the
+  unfused filter, 2.6–4.6× `eigh`.
+- Rewrote Limitations and Next steps to match what now exists (fused path,
+  compaction, rescue, census polish, λ family).
+- `refs.bib`: `jansson2008` had a `%` comment after the entry-type comma, which
+  plain BibTeX reads as a field name — the entry was silently dropped. Moved to a
+  line comment. Added `rump2006`.
+- Build: `tectonic -X compile docs/paper/batchnpa_results.tex` (12 pages, no
+  overfull boxes, no undefined references).
+
+### 2026-12-31 · Branch `shacker-combined`: proven intervals, interior point, lattice, atlas
+
+**Merged** `FT-maths-edge-FHM` (eaf5ff5) with `maths-edge-audit`, `feature-audit`, `shacker-recheck`,
+`shacker-hierarchy` and `shacker-fix`. The merge showed that the length-sorted word order had
+broken the nesting 1+AB in 2 (the docstring promised leading principal blocks). Two-party words now
+come first within a length, so named levels are leading blocks again and the stored exact
+certificates apply unchanged (with the other order they verify to 29.2 instead of 0.2509).
+
+**Built** (details and findings in [PASC27.md](PASC27.md))
+- `certify/verified.py`, `certify/inner.py`: verified lambda_max, proven lower bounds.
+- `solvers/ipm.py`, `solvers/ipm_jax.py`: batched interior point from a common strictly feasible start.
+- `builder/masks.py`, `solve(mask=...)`, `lift_state`: relaxations of different size in one batch.
+- `lattice/`: symmetry reduction, all 2^21 I3322 subsets, exact rational checks.
+- `screen/seesaw.py`, `screen.geometry.static_walls`, `screen.library.settle`.
+- `bench/`: `atlas`, `solvers`, `validate_masks`, `escalate`, `open_cases`, `figures`.
+
+**Fixed**
+- *Early stop lost its own proof.* An instance stopped because a certified bound met its target, but the
+  bound reported came from a state up to two chunks later. In a test batch 16 of 59 stopped instances
+  ended above their target. The best certificate seen is now kept (`BatchedADMM._cert_best`).
+- *Interior point lost centrality* on about 2 % of the I3322 row sets with a fixed 0.98 step (worst interval
+  3e-3); SDPT3's adaptive rule fixes it (2e-8).
+- *Gamma0 was singular at level 3*: qubit strategies satisfy polynomial identities. Strategies of
+  dimension 3 are used when qubits do not suffice.
+- SCS 3.4 stalls at 1e-7 on I3322 level 2; `hierarchy.solve_family` falls back to Clarabel, and the exact
+  bound decides whether the proposal is good enough.
+
+**Same machine, same 4096 instances** (lambda = 0.5, delta = 1e-4, Apple M4, 8 cores): ADMM census 92.8 s
+before and 82.3 s after the early-stop fix, 273 and 222 undecided; the atlas pipeline 3.1 s with quantum
+values certified. True count: 219 with an advantage, 3874 without, 3 open. So 51 of the 273 were wrong.
+
+### 2026-12-31 (later) · Native kernels, shared primal-dual start, one million instances
+
+- `native/ipm.c` (+ `ipm_kernel.h`, templated on precision) and `native/seesaw.c`, compiled on first use, with a
+  NumPy/JAX fallback. `solvers/ipm_native.py` computes the analytic center once per template.
+- Why native: with all cores busy each NumPy solve took 1.4 instead of 0.6 ms (1+AB), 10.3 instead of 3.8 ms
+  (level 2) and 224 instead of 54 ms (n = 52), because Accelerate's matrix products share one unit per core cluster.
+- Subset lattice 35 s (174 s before, 485 s with Clarabel); 4,096 census instances 0.60 s (3.1 s before, 82 s with ADMM);
+  1,000,000 instances 77, 32 and 29 s.
+- JAX version: same start, Schur matrix without scatter operations, Lanczos step lengths. A truncated Lanczos run
+  missed the smallest eigenvalue on about 1 % of the instances; it now runs all n steps for n <= 32 and
+  backtracks when an iterate leaves the cone. 5 times faster than before at level 2 on a CPU; not timed on a GPU.
+- MOSEK adapter in `bench/solvers.py` had never run and read the dual with the wrong sign (valid but useless
+  bounds, 45.9 for I3322). Fixed and checked on MOSEK's public server: 62 instances agree.
+- The atlas label check compared level-3 results with level 2; 43 "wrong labels" were instances where level 2
+  itself is misleading. The check now separates the two.
+
+### 2026-12-31 (evening) · MOSEK with a licence, first GPU timing, faster kernels
+
+- **MOSEK, timed fairly.** First run, moment form: ours 5 to 29 times faster. That was a weak baseline. In the dual form, with
+  one equation per free moment and the model reused, MOSEK is 1.1 to 33 times faster than in the moment form, and at n = 88 it
+  was level with our kernel (58.8 against 55.4 bounds/s). `bench/solvers.py` now uses the dual form (`mosek`) and keeps the other as `mosek-moment`.
+- **Native kernel** 1.2 times faster at n = 16 and 28, 1.4 at 52, 1.4 to 1.5 at 88: only the trailing block of X^-1 F_l Z that later groups read is
+  computed (row order chosen for it, `row_order`), the inner loops keep their sums in registers, and the solves read the factor where
+  LAPACK leaves it. Now 3.8, 3.5, 2.2, 2.1 and 1.2 times MOSEK. Tried and dropped: sorting groups by size, a smallest-size-first row order.
+- Checked: all 271,632 lattice intervals agree between the old and the new kernel (32.4 s against 34.9 s); the three
+  atlas runs of 1,000,000 settle the same fractions and are 6 to 10 % faster. The stored files are the earlier runs.
+- **MOSEK values**: 1,020 instances at tolerance 1e-9, none below our proven lower bounds, largest excess 1.4e-8.
+- **T4** (`regime/gpu_tesla_t4.json`, `precision/gpu_tesla_t4.json`): 13,634, 3,839, 701 and 47.5 certified bounds/s at n = 7, 16, 28, 52; the first
+  version gave 7,644, 1,612, 345 and 36.4 (commit 2ee4676). What helped: step lengths from an FP32 eigenvalue (46 ms against 4 ms per batch of
+  4,096 at n = 16), groups padded in size classes, the last quarter of a batch regrouped, FP32 start for n <= 32. The T4 stays 5 to 12 times slower than the M4 kernel.
+- A bug found on the way: after the FP32 phase the dual residual can be 1e-3, and the stop test at a target counted it once although the
+  certificate may lose it in every direction. 2 of 300 instances stopped without a proof (the certificate rejected them). The test now counts it fully.
+
+---
+
 ## Open issues
 
 1. ~~Stragglers~~: compaction and eigh fallback done (`8e1890a`); GPU confirmation pending.
@@ -748,9 +845,9 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
 3. **The `gap` metric in `bench.run`** is measured against the ADMM primal,
    which can overshoot slightly and give a negative gap. Report bound − MOSEK
    instead.
-4. **λ_max error term.** It uses a LAPACK backward-error bound, not interval
-   arithmetic. Consider Rump's Cholesky test if a fully verified bound is needed.
-5. ~~No GPU numbers yet~~: Modal T4/L4 and Kaggle T4 `quick` done; V100/A100/H100 pending.
+4. ~~λ_max error term~~: proven by default (`certify/verified.py`, 2026-12-31).
+5. ~~No GPU numbers yet~~: T4, L4 and A100 (FP64) done; V100, H100 and A100
+   FP32/TF32 pending.
 6. **Census prerequisites:** local bound by enumerating deterministic
    strategies (64 for 3322, 81 for CGLMP₃); running several levels on the
    same instances; compaction for random batches (stragglers).
@@ -770,9 +867,10 @@ gone; what remains is ADMM's own CPU cost, so on CPU BatchNPA ≈ MOSEK (ceiling
     previous level (lower levels are leading principal submatrices).
 15. **CUDA Graphs** (XLA command buffers) A/B test; **symmetry reduction**.
 16. ~~Stagnation-based fallback~~ (`d1add46`); still ≈5 % evicted at L2, B = 4096.
-17. **Fused polynomial-projection kernel** (Pallas/Triton): one kernel per
-    matrix, intermediates on-chip; expected to lift the T4 numbers from ~20 %
-    of bandwidth toward the compute roof.
+17. ~~Fused polynomial-projection kernel~~ (`poly-fused`, `screen16-fused`):
+    1.3–1.7× the unfused filter and 2.6–4.6× `eigh` on the L4 at n = 28–52. Open:
+    a 128 tile (n = 137 pads past the 64 limit and silently falls back), and the
+    non-finite iterates at n = 52, B = 1024 (issue 22).
 18. ~~Tail re-packing~~ (`acd19ba`); GPU measurement pending (preset `tail`).
 19. **A100/H100 stress runs** (TF32 and FP16 tensor cores).
 20. **Certified early stop on GPU**: measure the census speed-up from

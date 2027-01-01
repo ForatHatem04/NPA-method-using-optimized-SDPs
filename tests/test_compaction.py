@@ -138,3 +138,18 @@ def test_interior_point_rescue_certifies_tail(problem):
     rescued = res.iters >= 100
     # interior-point duals are tighter than ADMM's at tol 1e-6
     assert np.all(cert["bound"][rescued] - ref.primal_value[rescued] < 1e-5)
+
+
+def test_early_stop_keeps_the_certificate_that_stopped_it():
+    """An instance stopped because its certified bound met the target reports a bound that
+    meets the target, although its final state is a later iterate."""
+    from batchnpa.builder import I3322_SCENARIO, correlator_marginal_batch, deterministic_points
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    cg = correlator_marginal_batch(I3322_SCENARIO, 128, 0.25)
+    v = cg @ deterministic_points(I3322_SCENARIO).T
+    target = v.max(1) + 1e-4 * (v.max(1) - v.min(1))
+    C, off = objective_matrices(ms, cg)
+    st = ADMMSettings(tol=1e-6, max_iter=3000, cert_every=100, fallback_after=None, slots=32)
+    res, cert, _ = BatchedADMM(ms, st, dtype=jnp.float64).solve_certify(C, off, target=target)
+    assert res.stopped_early.sum() > 20
+    assert (cert["bound"][res.stopped_early] <= target[res.stopped_early]).all()

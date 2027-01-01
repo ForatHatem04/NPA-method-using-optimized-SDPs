@@ -1,0 +1,46 @@
+{
+ "n": 1024,
+ "family": "mixed",
+ "stage_1AB": {
+  "s": 5.376333749998594,
+  "open": 148,
+  "iters": 1322450
+ },
+ "cold": {
+  "s": 7.003868499999953,
+  "iters_total": 334050,
+  "iters_median": 875.0,
+  "converged": 0.9594594594594594,
+  "settled": 2
+ },
+ "warm": {
+  "s": 6.478541207998205,
+  "iters_total": 262950,
+  "iters_median": 550.0,
+  "converged": 0.9662162162162162,
+  "settled": 2
+ },
+ "warm_keep_rho": {
+  "s": 6.591190833001747,
+  "iters_total": 254000,
+  "iters_median": 625.0,
+  "converged": 0.972972972972973,
+  "settled": 2
+ },
+ "masked_1AB_in_level2_template": {
+  "instances": 512,
+  "s": 5.715412582998397,
+  "own_shape_s": 3.5143719999978202,
+  "slowdown": 1.6262969836437184
+ },
+ "ipm_one_core": {
+  "s": 1.2120723749976605,
+  "open_after_1AB": 146,
+  "open_after_2": 143
+ },
+ "labels_different_from_ipm": {
+  "cold": 3,
+  "warm": 3,
+  "warm_keep_rho": 3
+ }
+}

@@ -80,6 +80,12 @@ class ADMMSettings:
     repack: bool = True
     repack_frac: float = 0.25
     repack_min_slots: int = 64
+    # Masked instances (solve(mask=...)), X-step: "inside" averages each equality group over
+    # its entries in S x S only, so the iterates are those of the standalone small SDP.
+    # "all" averages over the whole template and leaves the entries outside S x S free
+    # (Z = V there). Both have the same optimum; "all" is slower, because the free entries
+    # carry the previous iterate into the average.
+    mask_average: str = "inside"
     # Early stop on the certified bound (JAX): every cert_every iterations the active
     # instances are certified on CPU threads (overlapped with the device). An instance
     # stops when its certified bound is <= its target (solve(target=...), e.g. the

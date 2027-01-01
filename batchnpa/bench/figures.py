@@ -1,0 +1,143 @@
+"""Poster figures from results/pasc27 (light surface, print).
+
+    python -m batchnpa.bench.figures
+
+Colours are the first slots of one validated categorical order; every series is also named
+by a legend or a direct label, so identity never rests on colour alone."""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path("results/pasc27")
+BLUE, ORANGE, AQUA, INK3 = "#257de0", "#f47230", "#00b894", "#4a4a4a"
+INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
+SEQ = ["#dbe9fa", "#a9cbf3"]
+
+
+def _style(plt):
+    plt.rcParams.update({
+        "figure.facecolor": "white", "axes.facecolor": "white", "font.size": 10,
+        "font.family": "sans-serif", "axes.edgecolor": "#c9c9c9", "axes.labelcolor": INK2,
+        "xtick.color": INK2, "ytick.color": INK2, "text.color": INK, "axes.grid": True,
+        "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True, "axes.titlesize": 11,
+        "axes.titleweight": "bold", "axes.titlelocation": "left", "axes.spines.top": False,
+        "axes.spines.right": False, "legend.frameon": False, "lines.linewidth": 2,
+        "savefig.bbox": "tight", "savefig.dpi": 200})
+
+
+def _save(fig, name):
+    out = ROOT / "figures"
+    out.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out / f"{name}.png")
+    fig.savefig(out / f"{name}.pdf")
+
+
+def lattice(plt):
+    d = json.loads((ROOT / "lattice/analysis.json").read_text())
+    k = np.arange(22)
+    q = np.array(d["quantiles_per_k"])
+    best = np.array([r["upper"] for r in d["best_per_k"]])
+    v2 = d["level2"][1]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9), gridspec_kw={"wspace": 0.28})
+    a.fill_between(k, q[:, 0], q[:, 4], color=SEQ[0], lw=0, label="all subsets")
+    a.fill_between(k, q[:, 1], q[:, 3], color=SEQ[1], lw=0, label="middle half")
+    a.plot(k, best, "-o", color=BLUE, ms=5, mec="white", mew=1, label="certified best subset")
+    a.axhline(v2, color=INK2, lw=1.5, ls=(0, (6, 4)))
+    a.annotate(f"level 2: {v2:.6f}", (0, v2), xytext=(0, -13), textcoords="offset points",
+               color=INK2, fontsize=9)
+    a.set(xlabel="extra moments k added to level 1", ylabel="certified bound on I3322",
+          title="All 2,097,152 subsets, certified", xticks=range(0, 22, 3), ylim=(0.236, 0.381))
+    a.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, fontsize=9)
+    gap = np.maximum(best - d["level2"][0], 1e-9)
+    b.semilogy(k, gap, "-o", color=BLUE, ms=5, mec="white", mew=1)
+    b.set(xlabel="extra moments k added to level 1", ylabel="best bound minus level-2 value",
+          title="Level 2 is reached at k = 16, not k = 8", xticks=range(0, 22, 3))
+    for kk, dx, dy, ha in ((8, 2, 12, "left"), (15, 4, 12, "left"), (16, -8, -4, "right")):
+        b.annotate(f"k = {kk}: {gap[kk]:.1e}", (kk, gap[kk]), xytext=(dx, dy), textcoords="offset points",
+                   fontsize=9, color=INK, ha=ha)
+    _save(fig, "lattice")
+
+
+def regime(plt):
+    f = ROOT / "regime/cpu_m4.json"
+    rows = json.loads(f.read_text())["rows"]
+    names = {"native": ("BatchNPA interior point", BLUE), "clarabel": ("Clarabel (direct API)", ORANGE),
+             "admm": ("BatchNPA ADMM", AQUA), "mosek": ("MOSEK (dual form)", INK3)}
+    marks = {"native": "o", "clarabel": "s", "admm": "^", "mosek": "D"}          # not by colour alone
+    fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9), gridspec_kw={"wspace": 0.28})
+    for key, (label, c) in names.items():
+        r = [x for x in rows if x["solver"] == key]
+        n = [x["n"] for x in r]
+        a.loglog(n, [x["bounds_per_s"] for x in r], "-" + marks[key], color=c, ms=6, mec="white", mew=1, label=label)
+        b.loglog(n, [x["excess_median"] for x in r], "-" + marks[key], color=c, ms=6, mec="white", mew=1, label=label)
+    for ax in (a, b):
+        t = sorted({x["n"] for x in rows})
+        ax.set_xticks(t, [str(v) for v in t])
+        ax.minorticks_off()
+        ax.set_xlabel("moment-matrix size n (3322, levels 1 to 3)")
+    a.set(ylabel="certified bounds per second", title="Throughput, all cores of an Apple M4")
+    b.set(ylabel="median certified excess (relative)", title="Tightness of the certified bound")
+    a.legend(loc="lower left", fontsize=9)
+    _save(fig, "regime")
+
+
+def validation(plt):
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6), sharey=True, gridspec_kw={"wspace": 0.08})
+    for ax, key, title in ((axes[0], "native", "Interior point"), (axes[1], "admm", "ADMM")):
+        r = list(csv.DictReader(open(ROOT / f"validation/instances_{key}.csv")))
+        k = np.array([int(x["k"]) for x in r])
+        e = np.maximum(np.array([float(x["error"]) for x in r]), 1e-11)
+        j = np.random.default_rng(0).uniform(-0.3, 0.3, len(k))
+        ax.semilogy(k + j, e, "o", color=BLUE, ms=3.5, alpha=0.45, mew=0)
+        med = [np.median(e[k == q]) for q in range(22)]
+        ax.semilogy(range(22), med, "-", color=INK, lw=1.5, label="median")
+        ax.axhline(1e-6, color=INK2, lw=1.5, ls=(0, (6, 4)))
+        ax.set(xlabel="extra moments k", title=title, xticks=range(0, 22, 3))
+    axes[0].set_ylabel("worst-case error against\nthe standalone solve")
+    axes[0].plot([], [], color=INK2, lw=1.5, ls=(0, (6, 4)), label="gate for the overall median, 1e-6")
+    axes[0].plot([], [], "o", color=BLUE, ms=5, label="one of 1,200 masked instances")
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center", ncol=3, fontsize=9,
+               bbox_to_anchor=(0.5, -0.1))
+    _save(fig, "validation")
+
+
+def atlas(plt):
+    fam = [("mixed0.25", "correlators + 0.25 marginals", BLUE), ("mixed1.0", "correlators + 1.0 marginals", ORANGE),
+           ("full", "full probability table", AQUA)]
+    fig, ax = plt.subplots(figsize=(6.2, 3.9))
+    for key, label, c in fam:
+        d = json.loads((ROOT / f"atlas/{key}_n16384.json").read_text())
+        full = [r for r in d["curve"] if r["n"] == d["curve"][0]["n"]]      # drop the remainder chunk
+        x = [r["start"] + r["n"] for r in full]
+        ax.plot(x, [100 * r["walls"] / r["n"] for r in full], "-o", color=c, ms=5, mec="white",
+                mew=1, label=label)
+    ax.axhline(20, color=INK2, lw=1.5, ls=(0, (6, 4)))
+    ax.annotate("go / no-go line: 20 %", (16384, 20), xytext=(0, -13), ha="right", textcoords="offset points",
+                fontsize=9, color=INK2)
+    ax.annotate("first chunk: no-signalling and\nTsirelson walls only", (1034, 26), xytext=(14, -2),
+                textcoords="offset points", fontsize=9, color=INK2, va="center")
+    ax.set(xlabel="instances processed", ylabel="settled without any SDP (%)", ylim=(0, 100),
+           title="Certificate reuse in the 3322 atlas")
+    ax.legend(loc="center right", fontsize=9, bbox_to_anchor=(1, 0.42))
+    _save(fig, "atlas_reuse")
+
+
+def main():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    _style(plt)
+    for f in (lattice, regime, validation, atlas):
+        try:
+            f(plt)
+            print("ok", f.__name__)
+        except FileNotFoundError as e:
+            print("skipped", f.__name__, "-", e.filename)
+
+
+if __name__ == "__main__":
+    main()

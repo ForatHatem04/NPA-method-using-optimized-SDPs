@@ -115,3 +115,94 @@ def test_orbit_index_finds_every_close_image():
     assert np.allclose(sc_, ref, atol=1e-5)
     assert np.allclose(np.einsum("qkm,qm->qk", lib.sign[gg] * np.take_along_axis(
         V[i], lib.perm[gg], axis=2), D), sc_, atol=1e-5)          # (i, g) really scores sc_
+
+
+def test_certify_batch_rigorous_option():
+    """rigorous=True (Cholesky proof of lambda_max) stays valid and within 1e-6 of the default."""
+    from batchnpa.builder import random_batch
+    from batchnpa.certify import certify_batch
+    from batchnpa.solvers import ADMMSettings, admm_numpy
+    sc = I3322_SCENARIO
+    ms = build_moment_structure(sc, "1+AB")
+    C, off = objective_matrices(ms, random_batch(sc, 6, seed_base=5))
+    res = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-6, check_every=10))
+    fast = certify_batch(ms, C, off, res.dual_matrix, workers=1)["bound"]
+    rig = certify_batch(ms, C, off, res.dual_matrix, workers=1, rigorous=True)["bound"]
+    assert np.isfinite(rig).all()
+    assert (rig >= fast - 1e-9).all() and (rig - fast).max() < 1e-6
+
+
+def test_static_walls_hold_on_level_1AB_and_not_beyond():
+    """The no-signalling and Tsirelson rows: counts, validity on solved moment matrices and
+    strategies, and the CHSH value they give without any SDP."""
+    from batchnpa.builder import chsh, i3322
+    from batchnpa.solvers import ADMMSettings, admm_numpy
+    N, h = g.static_walls(I3322_SCENARIO)
+    assert N.shape == (36 + 72, 15) and len(np.unique(N, axis=0)) == 108
+    assert ((g.deterministic_corr(I3322_SCENARIO) @ N.T) <= h).all()
+    ms = build_moment_structure(I3322_SCENARIO, "1+AB")
+    cg = np.concatenate([i3322()[None], correlator_marginal_batch(I3322_SCENARIO, 5, 1.0, seed_base=2)])
+    C, off = objective_matrices(ms, cg)
+    Z = admm_numpy.solve(ms, C, off, ADMMSettings(tol=1e-7, check_every=10)).X
+    assert (g.corr_moments(ms, Z) @ N.T <= h + 1e-5).all()
+    # level 1 violates positivity, so ns=False there
+    ms1 = build_moment_structure(I3322_SCENARIO, "1")
+    C1, o1 = objective_matrices(ms1, cg[:1])
+    y1 = g.corr_moments(ms1, admm_numpy.solve(ms1, C1, o1, ADMMSettings(tol=1e-8, check_every=10)).X)
+    assert (y1 @ N.T - h).max() > 1e-2
+    d0, d, _ = g.cg_to_corr(CHSH_SCENARIO, chsh()[None])
+    lib = Library.empty(CHSH_SCENARIO)
+    u, cuts = lib.upper(d[0])
+    assert cuts == 0 and 2 * np.sqrt(2) <= u + d0[0] <= 2 * np.sqrt(2) + 1e-12
+
+
+def test_cascade_reaches_the_full_lp():
+    """Adding rows block by block ends at the optimum over all rows."""
+    from batchnpa.screen.library import _dual_simplex_cascade, _lp_alpha, _rigorous_U
+    rng = np.random.default_rng(8)
+    for _ in range(20):
+        c, Ck = rng.standard_normal(15), rng.standard_normal((400, 15))
+        bk = np.abs(Ck).sum(1) * rng.uniform(0.2, 1.0, 400)
+        ref = _rigorous_U(c, Ck, bk, _lp_alpha(c, Ck, bk, "highs-ds"))
+        a, rows = _dual_simplex_cascade(c, Ck, bk, [16, 64, 400])
+        assert rows == 400 and abs(_rigorous_U(c, Ck, bk, a) - ref) < 1e-8 * (1 + abs(ref))
+
+
+def test_interior_point_beyond_qubit_identities():
+    """Level 3 needs strategies of dimension > 2 for a strictly feasible Gamma0."""
+    ms = build_moment_structure(I3322_SCENARIO, "3")
+    G0, mu = g.interior_point(ms)
+    assert ms.n == 88 and mu > 1e-6 and g.affine_feasible(ms, G0[None])[0]
+
+
+def test_walls_follow_the_level():
+    """The no-signalling rows need every row A_x B_y; level 1 does not have them."""
+    sc = I3322_SCENARIO
+    for level, rows in ((None, 72), ("1", 72), (1, 72), ("1+AA", 72), ("1+AB", 108), ("2", 108), ("1+AB+AAB+ABB", 108)):
+        assert len(Library.empty(sc, level=level, tau=None).N) == rows
+    with pytest.raises(ValueError, match="level 1"):
+        Library.empty(sc, level="1", static="ns+tsirelson")
+    assert len(Library.empty(sc, level="2", static="tsirelson", tau=None).N) == 72
+
+
+def test_level_1_screen_never_goes_below_the_level_1_value():
+    from batchnpa.builder import correlator_marginal_batch, deterministic_points, objective_matrices
+    from batchnpa.builder.objectives import cg_group_map
+    from batchnpa.certify import certify_batch, certify_lower
+    from batchnpa.solvers.ipm_native import make_ipm
+    sc, ms = I3322_SCENARIO, build_moment_structure(I3322_SCENARIO, "1")
+    s = make_ipm(ms, 1e-9)
+
+    def level_1(cg):
+        C, off = objective_matrices(ms, cg)
+        r = s.solve(C, off)
+        return certify_lower(ms, cg @ cg_group_map(ms), off, r.y, s.G0, s.mu0), certify_batch(ms, C, off, r.Y)["bound"]
+    known, test = correlator_marginal_batch(sc, 512, 0.25, 1000), correlator_marginal_batch(sc, 60, 0.25, 900000)
+    v = test @ deterministic_points(sc).T
+    below = {}
+    for level in ("1", "1+AB"):
+        lib = Library.empty(sc, level=level)
+        lib.add_cuts(known, level_1(known)[1])
+        r = screen(lib, test, v.max(1), v.min(1), 1e-4, [256], rank_on_device=False)
+        below[level] = int((r["upper"] < level_1(test)[0] - 1e-9).sum())
+    assert below["1"] == 0 and below["1+AB"] > 5          # the second number shows that the test can fail

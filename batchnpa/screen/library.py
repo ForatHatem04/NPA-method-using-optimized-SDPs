@@ -37,8 +37,8 @@ import numpy as np
 
 from ..builder.moment import MomentStructure
 from ..builder.operators import Scenario
-from .geometry import (affine_feasible, cg_to_corr, corr_moments, dim, gamma, interior_point,
-                       relabelling_group, U as UNIT)
+from .geometry import (affine_feasible, cg_to_corr, corr_moments, dim, gamma, has_product_rows, interior_point,
+                       relabelling_group, static_walls, U as UNIT)
 from .rigor import lam_min_lower, round_down, round_up
 
 
@@ -246,16 +246,30 @@ class Library:
     tau: float | None = 0.3
     cut_index: _OrbitIndex = None
     point_index: _OrbitIndex = None
+    N: np.ndarray = None                            # static walls N y <= h (every transfer LP)
+    h: np.ndarray = None
 
     @classmethod
     def empty(cls, sc: Scenario, orbits: bool = True, seed: int = 7, tau: float | None = 0.3,
-              point_cap: int | None = 128):
+              point_cap: int | None = 128, static: str | None = None, level=None):
+        """level: the NPA level whose values the library bounds (the last one, if several are run).
+        static: rows added to every transfer LP (geometry.static_walls): "ns+tsirelson", "tsirelson" or "none".
+        By default the level decides: the no-signalling rows are used if it contains every row A_x B_y. They are
+        not valid at level 1, so without a level only the Tsirelson rows are used, which hold at every level."""
         m = dim(sc)
         P = relabelling_group(sc) if orbits else np.eye(m)[None]
         perm, sign = _signed_perms(P)
         r = np.random.default_rng(seed).standard_normal(m)
         z = np.zeros((0, m))
         lib = cls(sc, perm, sign, r, z, z, np.zeros(0), z, np.zeros(0), tau=tau)
+        products = level is not None and has_product_rows(sc, level)
+        if static is None:
+            static = "ns+tsirelson" if products else "tsirelson"
+        if static not in ("ns+tsirelson", "tsirelson", "none"):
+            raise ValueError(f"unknown static walls {static!r}")
+        if static == "ns+tsirelson" and level is not None and not products:
+            raise ValueError(f"the no-signalling walls are not valid at level {level}")
+        lib.N, lib.h = (z, np.zeros(0)) if static == "none" else static_walls(sc, static != "tsirelson")
         if tau is not None:
             # points: rule 2 needs only a few good images; their orbits are far more
             # symmetric (~700 images within tau=0.3 per point vs ~180 per cut), so cap them:
@@ -399,15 +413,22 @@ class Library:
             i, g, sc = cand
             keep = sc > 0
             Call, ball = self._apply(g[keep], self.C[i[keep]]), self.b[i[keep]]
+        n0 = len(self.h)
+        Call, ball = np.concatenate([self.N, Call]), np.concatenate([self.h, ball])
+        if lp == "dsimplex":                 # one solve: the cuts of the next step are only added
+            if len(ball) == 0:
+                return best, 0
+            alpha, rows = _dual_simplex_cascade(c, Call, ball, [n0 + K for K in Ks], target)
+            return min(best, _rigorous_U(c, Call, ball, alpha)), max(0, rows - n0)
         for K in Ks:
-            Ck, bk = Call[:K], ball[:K]
+            Ck, bk = Call[:n0 + K], ball[:n0 + K]
             if len(bk) == 0:
                 break
             alpha = _lp_alpha(c, Ck, bk, lp, target)
-            used = len(bk)
+            used = len(bk) - n0
             if alpha is not None:
                 best = min(best, _rigorous_U(c, Ck, bk, alpha))
-            if best <= target or K >= len(ball):
+            if best <= target or n0 + K >= len(ball):
                 break
         return best, used
 
@@ -455,6 +476,8 @@ def _rank_fn(p: int, k: int):
 
 def _rigorous_U(c, Ck, bk, alpha) -> float:
     """b^T alpha + ||c - Ck^T alpha||_1 for alpha >= 0, rounded up rigorously."""
+    use = alpha > 0                          # at most m rows for a vertex solution
+    Ck, bk, alpha = Ck[use], bk[use], alpha[use]
     r = c - Ck.T @ alpha
     kk = len(bk) + len(c) + 2
     Ec = 2 * gamma(kk) * (np.abs(bk) @ alpha + np.abs(r).sum() + np.abs(c).sum()
@@ -486,6 +509,11 @@ def _lp_alpha(c, Ck, bk, method: str = "dsimplex", target: float = -np.inf):
 
 
 def _dual_simplex_alpha(c, Ck, bk, target=-np.inf, tol=1e-10):
+    """_dual_simplex_cascade with all rows from the start."""
+    return _dual_simplex_cascade(c, Ck, bk, [len(bk)], target, tol)[0]
+
+
+def _dual_simplex_cascade(c, Ck, bk, Rs, target=-np.inf, tol=1e-10):
     """Dense dual simplex for max c.y s.t. Ck y <= bk, |y| <= 1, on an active set of
     m rows (cuts or box faces). The LPs are skinny (m ~ 15 columns, K <= ~1e3 rows),
     so a solver call to HiGHS/MOSEK is mostly overhead; this is ~10x faster.
@@ -495,22 +523,38 @@ def _dual_simplex_alpha(c, Ck, bk, target=-np.inf, tol=1e-10):
     lam >= 0, so every iterate's cut multipliers are a valid alpha, with
     U(alpha) <= b_W . lam (the box multipliers only overpay the l1 term). Stops at
     primal feasibility (optimal), when b_W . lam <= target (enough for rule 1), or at
-    an iteration cap (degenerate cycling): all three return a usable alpha."""
+    an iteration cap (degenerate cycling): all three return a usable alpha.
+
+    Rs: increasing row counts. Pricing sees the first Rs[0] rows until they are satisfied,
+    then the first Rs[1], and so on; the basis is kept, since adding rows leaves it dual
+    feasible. Returns (alpha, rows priced)."""
     K, m = Ck.shape
-    A = np.vstack([Ck, np.eye(m), -np.eye(m)])
-    b = np.concatenate([bk, np.ones(2 * m)])
-    nrm = np.linalg.norm(A, axis=1) + 1e-300
-    W = np.where(c >= 0, K + np.arange(m), K + m + np.arange(m))
-    Minv = np.linalg.inv(A[W])
+    A = np.vstack([np.eye(m), -np.eye(m), Ck])
+    b = np.concatenate([np.ones(2 * m), bk])
+    nrm = np.concatenate([np.ones(2 * m), np.sqrt(np.einsum("ij,ij->i", Ck, Ck)) + 1e-300])
+    An, bn = A / nrm[:, None], b / nrm
+    W = np.where(c >= 0, np.arange(m), m + np.arange(m))
+    Minv = np.diag(np.where(c >= 0, 1.0, -1.0))
     lam = np.abs(c).astype(float)
     stop = target - 1e-9 * (1 + abs(target)) if np.isfinite(target) else -np.inf
+    Rs = [min(R, K) for R in Rs]
+    j = 0
     for it in range(20 * m + K):
         if b[W] @ lam <= stop:
             break
         y = Minv @ b[W]
-        s = (b - A @ y) / nrm
+        R = 2 * m + Rs[j]
+        s = bn[:R] - An[:R] @ y
         r = int(np.argmin(s))
-        if s[r] >= -tol * (1 + abs(b[r]) / nrm[r]):
+        while s[r] >= -tol * (1 + abs(bn[r])) and j + 1 < len(Rs) and Rs[j] < K:
+            j += 1                           # satisfied: price the next block too
+            lo, R = R, 2 * m + Rs[j]
+            if R > lo:
+                s2 = bn[lo:R] - An[lo:R] @ y
+                r2 = int(np.argmin(s2))
+                s = np.concatenate([s, s2])
+                r = lo + r2 if s2[r2] < s[r] else r
+        if s[r] >= -tol * (1 + abs(bn[r])):
             break
         u = Minv.T @ A[r]
         pos = u > 1e-12
@@ -527,9 +571,9 @@ def _dual_simplex_alpha(c, Ck, bk, target=-np.inf, tol=1e-10):
             Minv = np.linalg.inv(A[W])
             lam = np.maximum(Minv.T @ c, 0.0)
     alpha = np.zeros(K)
-    cut = W < K
-    alpha[W[cut]] = lam[cut]
-    return alpha
+    cut = W >= 2 * m
+    alpha[W[cut] - 2 * m] = lam[cut]
+    return alpha, Rs[j]
 
 
 _MOSEK_ENV = None
@@ -583,6 +627,50 @@ def _bounds(lib, d0, d, err, thr, cuts, pts, Ks, pre, pre_points, lp):
         u, ncut[k] = lib.upper(d[k], Ks, pre, target, pick(cuts, k), lp)
         up[k] = safe_sum_up(np.array(d0[k]), np.array(u), np.array(err[k]))
     return up, lo, ncut
+
+
+def _settle_rows(lib, d0, d, err, lower0, eps, cuts, pts, Ks, lp):
+    B = len(d)
+    up, lo, ncut = np.empty(B), np.asarray(lower0, float).copy(), np.zeros(B, int)
+    pick = lambda r, k: None if r is None else tuple(x[k] for x in r)
+    for k in range(B):
+        l = lib.lower(d[k], cand=pick(pts, k)) if pts is not None else -np.inf
+        if np.isfinite(l):
+            lo[k] = max(lo[k], safe_sum_down(np.array(d0[k]), np.array(l), -np.array(err[k])))
+        target = lo[k] + eps[k] - d0[k] - err[k] - 1e-12 * (abs(lo[k]) + abs(d0[k]) + err[k])
+        none = (np.zeros(0, int), np.zeros(0, int), np.zeros(0))
+        u, ncut[k] = lib.upper(d[k], Ks, 0, target, none if cuts is None else pick(cuts, k), lp)
+        up[k] = safe_sum_up(np.array(d0[k]), np.array(u), np.array(err[k]))
+    return up, lo, ncut
+
+
+def settle(lib: Library, cg: np.ndarray, lower0: np.ndarray, eps: np.ndarray, Ks=(64, 256, 1024),
+           lp: str = "dsimplex", pool=None) -> dict:
+    """Two-sided screening: proven (lower, upper) on the value of each instance from the
+    library alone; an instance is settled when upper - lower <= eps. lower0: a proven lower
+    bound known beforehand (e.g. the local bound). If every point in the library is a point of
+    the quantum set, the interval holds for the quantum value itself, otherwise for the level
+    of the points. Needs the orbit index (lib.tau set)."""
+    import time
+    t0 = time.perf_counter()
+    cg = np.atleast_2d(cg)
+    d0, d, err = cg_to_corr(lib.sc, cg)
+    d = lib.canonical(d)
+    cuts = lib.cut_index.query(d / (np.linalg.norm(d, axis=1, keepdims=True) + 1e-300), max(Ks))
+    pts = lib.point_index.query(d, 8)
+    t1 = time.perf_counter()
+    B = len(cg)
+    if pool is None or B < 2:
+        up, lo, ncut = _settle_rows(lib, d0, d, err, lower0, eps, cuts, pts, Ks, lp)
+    else:
+        lite = lib.lite()
+        sub = lambda r, s: None if r is None else tuple(x[s] for x in r)
+        futs = [pool.submit(_settle_rows, lite, d0[s], d[s], err[s], lower0[s], eps[s], sub(cuts, s),
+                            sub(pts, s), Ks, lp)
+                for s in np.array_split(np.arange(B), min(B, getattr(pool, "_max_workers", 4)))]
+        up, lo, ncut = (np.concatenate(x) for x in zip(*(f.result() for f in futs)))
+    return {"upper": up, "lower": lo, "settled": up - lo <= eps, "cuts": ncut,
+            "rank_s": t1 - t0, "bounds_s": time.perf_counter() - t1}
 
 
 def screen(lib: Library, cg: np.ndarray, L: np.ndarray, Lmin: np.ndarray,
