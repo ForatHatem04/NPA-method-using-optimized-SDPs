@@ -28,6 +28,10 @@ range over the 64 deterministic points. Everything below is decided with integer
    - all of rank one: with U_i = 1 - 2 D_i = -S_i, a monomial of l letters is, up to the sign (-1)^|S letters|, an
      average of products V of l of the U_i, and 1 - Re<V> = |V psi - psi|^2 / 2 <= 2 l sum n_i p_i. The signed
      coefficients must add up to zero exactly; only negative ones cost something.
+   Then c - L <= -(rho - kappa) sum p_i for all qubit strategies. Changing each of the 15 coefficients by at most r moves
+   the left side, relative to the point, by at most r C sum p_i, with C = 4 (a product of bits changes with probability at
+   most p_i + p_j) or 5/2 if b = 0 (at most sqrt(p_i p_j)). So the tie survives for r <= (rho - kappa) / C, and the gap of
+   a fixed strategy above L + delta R for r < (value - L - delta R) / (15 (1 + delta)). The smaller one is reported.
 """
 import gzip
 import json
@@ -333,12 +337,14 @@ def check(doc, r):
     need(claim == r["claim"], "claimed %s, proven %s" % (r["claim"], claim))
     three = yes and dim == 3 and U is not None and U - big <= DELTA * R
     need(bool(r.get("exact_three")) <= three, "dimension 3 is not proven to suffice")
-    out = {"id": r["id"], "claim": claim, "three": three, "dimension": dim, "L": L, "R": R, "Q2": (L2, U2), "Q": (big, U),
+    white = Fr(4 * c[()] + 2 * sum(c[(i,)] for i in range(6)) + sum(c[t] for t in PAIRS), 4 * h)
+    out = {"id": r["id"], "white": white, "claim": claim, "three": three, "dimension": dim, "L": L, "R": R, "Q2": (L2, U2), "Q": (big, U),
            "constant_branch": max(branches[:12]) > branches[12], "tie": None}
     if r.get("tie"):
         at, rho, kappa = tie(doc, r["tie"], c, h, r["tie"].get("bits", bits))
         need(at == L, "the point of the tie is not a best deterministic point")
         out["tie"] = (rho, kappa)
+        out["radius"] = min((rho - kappa) / (4 if any(r["tie"]["mask"]) else Fr(5, 2)), (big - L - DELTA * R) / (15 * (1 + DELTA)))
     out["gap_over_tie"] = out["tie"] is not None and big - L > DELTA * R
     out["qubit_beats_local"] = L2 > L
     return out
@@ -364,6 +370,12 @@ def verify(path, show=False):
             print("  %s: L = %s, R = %s, Q2 in [%.10f, %.10f]%s, Q in [%.10f, %s], dimension %d" % (
                 x["id"], x["L"], x["R"], *map(float, x["Q2"]), ", Q2 = L exactly" if x["tie"] else "", x["Q"][0],
                 "%.10f" % x["Q"][1] if x["Q"][1] is not None else "?", x["dimension"]))
+            white = x["white"]                               # the score of two independent fair coins
+            if white < x["L"] < x["Q"][0]:
+                print("     the strategy beats L with up to %.3g %% of its outputs replaced by fair coins" % (
+                    100 * float((x["Q"][0] - x["L"]) / (x["Q"][0] - white))))
+            if x["tie"]:
+                print("     also true if every coefficient changes by up to %.3g" % float(x["radius"] * (1 - Fr(1, 10 ** 6))))
     return out
 
 

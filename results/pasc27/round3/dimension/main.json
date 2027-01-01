@@ -1,0 +1,81 @@
+{
+ "delta": 0.0001,
+ "runs": [
+  {
+   "file": "mixed0.25_n1000000_nowalls.npz",
+   "family": "mixed0.25",
+   "seed": 0,
+   "instances": 1000000,
+   "answered_by_the_atlas": 999645,
+   "left": 355
+  },
+  {
+   "file": "mixed1.0_n1000000_nowalls.npz",
+   "family": "mixed1.0",
+   "seed": 0,
+   "instances": 1000000,
+   "answered_by_the_atlas": 999965,
+   "left": 35
+  },
+  {
+   "file": "full_n1000000_nowalls.npz",
+   "family": "full",
+   "seed": 0,
+   "instances": 1000000,
+   "answered_by_the_atlas": 999991,
+   "left": 9
+  }
+ ],
+ "families": {
+  "mixed0.25": {
+   "yes": 323,
+   "no": 32,
+   "open": 0,
+   "dimension_3_suffices": 206,
+   "qubits_exactly_classical": 77,
+   "qubits_beat_classical": 246,
+   "neither": 0,
+   "largest_gap": 0.007670550998858101
+  },
+  "mixed1.0": {
+   "yes": 29,
+   "no": 6,
+   "open": 0,
+   "dimension_3_suffices": 25,
+   "qubits_exactly_classical": 14,
+   "qubits_beat_classical": 15,
+   "neither": 0,
+   "largest_gap": 0.006288655765961783
+  },
+  "full": {
+   "yes": 6,
+   "no": 3,
+   "open": 0,
+   "dimension_3_suffices": 4,
+   "qubits_exactly_classical": 3,
+   "qubits_beat_classical": 3,
+   "neither": 0,
+   "largest_gap": 0.0015510956297591152
+  }
+ },
+ "ties_not_proven": [],
+ "yes_smallest_gap_over_R": 0.00010010896010744714,
+ "no_largest_gap_over_R": 9.964151854418474e-05,
+ "widest_qubit_interval_over_R": 8.204387925346843e-07,
+ "largest_bound_is_a_constant_branch": 89,
+ "seconds": {
+  "select_and_audit": 26.476708083995618,
+  "random_starts": 9.611341250012629,
+  "qubit_constant": 0.20356641699618194,
+  "qubit_rank_one": 12.801719833005336,
+  "global_52": 0.8348169589880854,
+  "chains": 12.475566042019636,
+  "global_88": 0.7059020830056397,
+  "global_124": 4.024188124996726,
+  "global_160": 1.4253314169909572,
+  "exact_decisions": 13.115568708992214,
+  "ties": 7.260050374999992,
+  "independent_check": 4.880383290990721
+ },
+ "proof_bytes": 12261444
+}

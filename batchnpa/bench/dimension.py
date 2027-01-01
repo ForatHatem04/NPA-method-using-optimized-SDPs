@@ -232,10 +232,10 @@ def _round(G, bits):
 
 def finish(job):
     """Decide one record exactly, with the fewest bits that leave its claims and its qubit bound intact."""
-    r, rows = job
+    r, rows, *choices = job
     V, doc = checker(), {"rows": rows}
     best = None
-    for bits in BIT_CHOICES[::-1]:
+    for bits in (choices or BIT_CHOICES)[::-1]:
         s = {**r, "bits": bits, "q": _round(r["q"], bits), "fixed": [_round(g, bits) for g in r["fixed"]]}
         if r.get("global") is not None:
             s["global"] = _round(r["global"], bits)
@@ -258,17 +258,17 @@ def finish(job):
             best = (s, out)
         else:
             break
-        if bits == BIT_CHOICES[-1]:
+        if bits == (choices or BIT_CHOICES)[-1]:
             first = out["Q2"][1]
     return best
 
 
 def finish_tie(job):
     """The tie record with the fewest bits that still pass, or None."""
-    c, z, rows = job
+    c, z, rows, *choices = job
     V, best = checker(), None
     obj, h = V.objective(c)
-    for bits in BIT_CHOICES[::-1]:
+    for bits in (choices or BIT_CHOICES)[::-1]:
         s = {"m": z["m"], "mask": z["mask"], "bits": bits, "fixed": [_round(g, bits) for g in z["fixed"]], "q": _round(z["q"], bits)}
         # rounding must not touch the exact cancellation: the first row is computed again from the others
         words = rows["Q" + str(len(s["q"]))]
@@ -282,7 +282,7 @@ def finish_tie(job):
     return best
 
 
-def ties(study, records, rows, workers):
+def ties(study, records, rows, workers, reserves=RESERVES, bits=()):
     """Prove Q2 = L where a YES has no qubit strategy above L. Adds the proofs to the records."""
     from ..solvers.qubit import TieProposer
     V = checker()
@@ -291,7 +291,7 @@ def ties(study, records, rows, workers):
         return []
     T = TieProposer(threads=study.threads)
     with ProcessPoolExecutor(workers) as ex:
-        for m in RESERVES:
+        for m in reserves:
             if not todo:
                 break
             shifted, masks = [], []
@@ -309,7 +309,7 @@ def ties(study, records, rows, workers):
                 shifted.append([float(f[t] + (Fraction(1, m) if len(t) == 1 else 0)) for t in c])
                 masks.append(b)
             prop = T(np.array(shifted))
-            jobs = [(records[k][0]["cg"], {"m": m, "mask": b, "q": G, "fixed": F}, rows) for k, b, (G, F) in zip(todo, masks, prop)]
+            jobs = [(records[k][0]["cg"], {"m": m, "mask": b, "q": G, "fixed": F}, rows, *bits) for k, b, (G, F) in zip(todo, masks, prop)]
             left = []
             for k, z in zip(todo, ex.map(finish_tie, jobs)):
                 if z is None:
@@ -320,9 +320,52 @@ def ties(study, records, rows, workers):
     return todo
 
 
+#: Integer inequalities with classical value 0, qubit value exactly 0 and a rational qutrit strategy above it:
+#: coefficients (constant, P_0..P_5, P_i P_j), Schmidt coefficients, one ray per input, and +1 where the effect is
+#: the projector on the complement of the ray, -1 where it is the projector on the ray.
+EXAMPLES = {
+    # the smallest coefficients found; the strategy is within delta R of the quantum supremum
+    "B5": ([0, -5, -1, -3, -5, -1, -5, 5, 5, 1, 4, -3, 4, -4, 3, 4], [9, 6, 5],
+           [[-30, -5, 1], [-10, -30, 2], [-5, 25, -30], [-2, -30, -11], [-30, -14, 1], [2, 30, -16]], [1, -1, -1, -1, 1, -1]),
+    # a strategy with very small integers, and one within delta R of the supremum
+    "B7": ([0, -7, -2, -4, -6, -1, -7, 6, 7, 2, 6, -6, 6, -6, 3, 6], [3, 2, 2],
+           [[-6, 2, 0], [-2, 6, -2], [-1, -2, 6], [0, 6, 0], [-6, 5, -1], [0, -6, 6]], [1, -1, -1, -1, 1, -1]),
+    "B7-accurate": ([0, -7, -2, -4, -6, -1, -7, 6, 7, 2, 6, -6, 6, -6, 3, 6], [9, 6, 5],
+                    [[-31, 9, -2], [-11, 31, -11], [-3, -11, 31], [-1, 31, 1], [-31, 23, -5], [2, -30, 31]], [1, -1, -1, -1, 1, -1]),
+    # larger gaps, hence more noise
+    "CG12": ([0, -11, -4, -6, -10, -1, -12, 10, 11, 3, 10, -10, 10, -10, 4, 11], [14, 10, 9],
+             [[12, -5, 4], [-3, 11, -13], [-1, 3, 18], [3, 17, -9], [17, -15, 13], [0, 2, -9]], [1, -1, -1, -1, 1, -1]),
+    "CG200": ([0, -200, -110, -16, -62, -44, -105, 124, 142, 86, 116, -114, 108, -114, 16, 120], [11, 10, 8],
+              [[-1, -7, 13], [-10, -2, -15], [5, -8, -18], [-1, 0, -12], [6, 15, -17], [-12, 15, 16]], [-1, -1, 1, -1, -1, 1])}
+
+
+def examples(path: Path):
+    """Write the witnesses of EXAMPLES. The qutrit strategies are rational, so they are stored as they are."""
+    V, out, rows = checker(), [], short_rows()
+    for name, (c, state, rays, sign) in EXAMPLES.items():
+        S = Study([name], np.array(c, float)[None])
+        S.random(((2, 400, 1000), (3, 400, 1000)))
+        S.qubit_upper()
+        for level in GLOBAL:
+            S.global_upper(level, np.array([0]))
+        r, more = S.record(0)
+        rows.update(more)
+        r.update(small=None, large={"state": state, "rays": rays, "sign": sign})
+        if S.Uf[0] is not None:
+            rows["P" + str(len(S.Uf[0][0]))], r["global"] = S.Uf[0]
+        rec = [list(finish((r, rows, 44)))]
+        if ties(S, rec, rows, 2, (64, 256, 1000) + RESERVES, (44,)):
+            raise AssertionError(name + ": the tie was not proven")
+        out.append(rec[0][0])
+    with gzip.open(path, "wt", compresslevel=9) as f:
+        json.dump({"rows": rows, "proofs": out}, f, separators=(",", ":"))
+    V.main([path])
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("files", type=Path, nargs="+", help="atlas .npz files")
+    p.add_argument("files", type=Path, nargs="*", help="atlas .npz files")
+    p.add_argument("--examples", type=Path, help="write the witnesses of the small integer examples and stop")
     p.add_argument("--out", type=Path, default=Path("results/pasc27/round3/dimension"))
     p.add_argument("--proof", type=Path, help="where to write the witnesses (default: <out>.json.gz)")
     p.add_argument("--no-audit", action="store_true", help="skip generating all objectives of the atlas again")
@@ -330,6 +373,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     import os
     workers = args.workers or os.cpu_count() or 1
+    if args.examples:
+        return examples(args.examples)
+    if not args.files:
+        p.error("give at least one atlas file, or --examples")
     t0 = time.perf_counter()
     names, runs = [], []
     for f in args.files:
