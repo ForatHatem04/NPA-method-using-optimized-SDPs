@@ -133,7 +133,7 @@ def main(argv=None):
     eps = args.delta * (vals.max(1) - vals.min(1))
     Ks = tuple(int(k) for k in args.K.split(","))
     args.workers = args.workers or os.cpu_count() or 1
-    lib = Library.empty(sc)
+    lib = Library.empty(sc, level="1+AB")
     bounds = Bounds(sc, args.tol, args.workers)
     for lvl in ("1+AB", "2", "1+AB+AAB+ABB", "3"):                           # start-up, not timed
         bounds(lvl, cg[:1])

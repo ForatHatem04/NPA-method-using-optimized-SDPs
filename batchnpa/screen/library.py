@@ -37,7 +37,7 @@ import numpy as np
 
 from ..builder.moment import MomentStructure
 from ..builder.operators import Scenario
-from .geometry import (affine_feasible, cg_to_corr, corr_moments, dim, gamma, interior_point,
+from .geometry import (affine_feasible, cg_to_corr, corr_moments, dim, gamma, has_product_rows, interior_point,
                        relabelling_group, static_walls, U as UNIT)
 from .rigor import lam_min_lower, round_down, round_up
 
@@ -251,17 +251,24 @@ class Library:
 
     @classmethod
     def empty(cls, sc: Scenario, orbits: bool = True, seed: int = 7, tau: float | None = 0.3,
-              point_cap: int | None = 128, static: str = "ns+tsirelson"):
-        """static: rows added to every transfer LP (geometry.static_walls): "ns+tsirelson" for
-        levels containing 1+AB, "tsirelson" for level 1, "none"."""
+              point_cap: int | None = 128, static: str | None = None, level=None):
+        """level: the NPA level whose values the library bounds (the last one, if several are run).
+        static: rows added to every transfer LP (geometry.static_walls): "ns+tsirelson", "tsirelson" or "none".
+        By default the level decides: the no-signalling rows are used if it contains every row A_x B_y. They are
+        not valid at level 1, so without a level only the Tsirelson rows are used, which hold at every level."""
         m = dim(sc)
         P = relabelling_group(sc) if orbits else np.eye(m)[None]
         perm, sign = _signed_perms(P)
         r = np.random.default_rng(seed).standard_normal(m)
         z = np.zeros((0, m))
         lib = cls(sc, perm, sign, r, z, z, np.zeros(0), z, np.zeros(0), tau=tau)
+        products = level is not None and has_product_rows(sc, level)
+        if static is None:
+            static = "ns+tsirelson" if products else "tsirelson"
         if static not in ("ns+tsirelson", "tsirelson", "none"):
             raise ValueError(f"unknown static walls {static!r}")
+        if static == "ns+tsirelson" and level is not None and not products:
+            raise ValueError(f"the no-signalling walls are not valid at level {level}")
         lib.N, lib.h = (z, np.zeros(0)) if static == "none" else static_walls(sc, static != "tsirelson")
         if tau is not None:
             # points: rule 2 needs only a few good images; their orbits are far more

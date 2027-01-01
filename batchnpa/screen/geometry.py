@@ -89,6 +89,13 @@ def deterministic_corr(sc: Scenario) -> np.ndarray:
     return np.array(pts)
 
 
+def has_product_rows(sc: Scenario, level) -> bool:
+    """Whether the NPA level contains every row A_x B_y, which the no-signalling walls need."""
+    from ..builder.operators import ALICE, BOB, generating_words
+    words = set(generating_words(sc, level))
+    return all((a, b) in words for a in sc.ops(ALICE) for b in sc.ops(BOB))
+
+
 def static_walls(sc: Scenario, ns: bool = True):
     r"""Inequalities N y <= h that hold on every Q_k, without solving any SDP.
 
@@ -103,7 +110,7 @@ def static_walls(sc: Scenario, ns: bool = True):
     They need the row A_x B_y, so they hold at every level containing 1+AB (each p(ab|xy) is
     the squared norm of (projector a of A_x)(projector b of B_y)|psi>, a combination of the
     rows 1, A_x, B_y, A_x B_y), but NOT at level 1: I3322 has 0.375 there and 0.3660 with
-    them. Use ns=False for level 1.
+    them. Use ns=False for level 1 (Library.empty chooses by the level, see has_product_rows).
 
     h is 1 (exact) and 2 sqrt(2) rounded up."""
     _check_binary(sc)
